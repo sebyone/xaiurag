@@ -1,0 +1,39 @@
+[build-system]
+requires = ["scikit-build-core>=0.8", "pybind11>=2.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "xaiurag"
+version = "0.8.23"
+description = "Synchronous embedded vector store with a custom binary store and standalone brute-force/HNSW indexes, shaped after the OpenAI Vector Stores API."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "Sebyone S.r.l. — development team", email = "developers@sebyone.it" }]
+keywords = ["vector-store", "embeddings", "hnsw", "pgvector", "rag", "semantic-search"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C++",
+  "License :: Public Domain",
+  "Topic :: Database",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+# In-process local models (no HTTP server): embeddings + reranking via BAAI's
+# FlagEmbedding, loaded directly into the Python process. See xaiurag.local_flag.
+flag = ["FlagEmbedding>=1.2"]
+
+[tool.scikit-build]
+# Build only the Python module; drive CMake from the repo root.
+cmake.source-dir = "."
+cmake.args = ["-DXAIURAG_BUILD_PYTHON=ON", "-DXAIURAG_BUILD_TESTS=OFF", "-DXAIURAG_BUILD_EXAMPLES=OFF"]
+wheel.packages = ["python/xaiurag"]
+
+[tool.scikit-build.cmake.define]
+CMAKE_BUILD_TYPE = "Release"
+
+# Ship the default INI inside the package so it can be found next to the module.
+[tool.scikit-build.wheel.force-include]
+"src/xaiurag.ini" = "xaiurag/xaiurag.ini"

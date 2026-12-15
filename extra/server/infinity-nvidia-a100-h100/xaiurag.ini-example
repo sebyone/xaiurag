@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: CC0-1.0
+# xaiurag — synchronous embedded vector store
+# https://github.com/sebyone/xaiurag
+#
+# Copyright (c) 2026 Sebyone S.r.l. — development team <developers@sebyone.it>
+#
+# Dedicated to the public domain (CC0 1.0); no warranty. See LICENSE at the
+# repository root for the full dedication.
+
+# xaiurag.ini — example tuned for the local Infinity server installed by THIS
+# folder (NVIDIA A100 / H100 datacenter; bfloat16, large batch 128, ctx 8192).
+#
+# The installa-bge-m3-mxbai-rerank*.sh scripts here bring up ONE Infinity process
+# that serves BOTH models on port 7997:
+#   - embeddings : BAAI/bge-m3                         (1024-dim)
+#   - reranking  : mixedbread-ai/mxbai-rerank-xsmall-v1
+#
+# To use it: copy this file to the component dir as xaiurag.ini (or point
+# $XAIURAG_CONFIG at it), then run xaiurag with XAIURAG_USE_LOCAL=1 so the loader
+# selects the "-local" profiles below. Chat is NOT served by Infinity: leave the
+# remote [chat]/[chat.local] endpoints as they fit your setup.
+#
+#   export XAIURAG_CONFIG=$(pwd)/xaiurag.ini-example
+#   export XAIURAG_USE_LOCAL=1
+#
+# Precedence: INI file < XAIURAG_USE_LOCAL < per-field env (XAIURAG_EMBED_BASE_URL, …).
+
+[embeddings]
+default = bge-m3
+
+# Remote fallback (used when XAIURAG_USE_LOCAL is unset/0).
+[embeddings.bge-m3]
+base_url = http://192.168.2.232:8001
+model = BAAI/bge-m3
+dimension = 1024
+timeout_seconds = 30
+api_key =
+
+# LOCAL: bge-m3 on the Infinity server this folder installs (A100/H100, bf16).
+# Selected automatically when XAIURAG_USE_LOCAL=1 (as "<default>-local").
+[embeddings.bge-m3-local]
+base_url = http://localhost:7997
+model = BAAI/bge-m3
+dimension = 1024
+timeout_seconds = 30
+api_key =
+
+# Offline deterministic fallback; no network. base_url empty => LocalEmbedder.
+[embeddings.local]
+base_url =
+model = xaiurag-local-hash-v1
+dimension = 256
+
+# Chat (remote) — Infinity does not serve chat. Point this at your LLM server.
+[chat]
+base_url = http://192.168.2.232:8000/v1
+model = Qwen/Qwen3-8B
+timeout_seconds = 120
+temperature = 0.2
+max_tokens = 512
+api_key =
+
+# Chat (local) — any OpenAI-compatible /v1 server (e.g. vLLM) you host yourself.
+[chat.local]
+base_url = http://localhost:8000/v1
+model = Qwen/Qwen2.5-3B-Instruct
+timeout_seconds = 120
+temperature = 0.2
+max_tokens = 512
+api_key =
+
+# Reranker (remote) fallback.
+[rerank]
+base_url = http://192.168.2.232:8002
+path = /rerank
+model = Qwen/Qwen3-Reranker-0.6B
+timeout_seconds = 30
+api_key =
+
+# LOCAL reranker: mxbai-rerank-xsmall-v1 on the same Infinity server (:7997).
+# Used automatically when XAIURAG_USE_LOCAL=1.
+[rerank.local]
+base_url = http://localhost:7997
+path = /rerank
+model = mixedbread-ai/mxbai-rerank-xsmall-v1
+timeout_seconds = 30
+api_key =
+
+# Vector index (local store; unrelated to the Infinity services).
+[index]
+type = brute
+metric = cosine_normalized
+hnsw_m = 16
+hnsw_ef_construction = 200
+hnsw_ef_search = 40

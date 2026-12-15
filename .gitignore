@@ -1,0 +1,30 @@
+# Build output
+/build/
+*.o
+*.a
+*.so
+*.dll
+*.dylib
+
+# Databases produced by demo/tests
+*.db
+*.db-wal
+*.db-shm
+xaiurag_demo.db*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+/dist/
+/wheelhouse/
+.pytest_cache/
+_skbuild/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Local AI-assistant guidance (not versioned)
+CLAUDE.md
