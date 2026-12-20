@@ -1,0 +1,86 @@
+# Continuous integration: build and test xaiurag on every push / PR to main.
+#
+# Two jobs: the native C++ core + both test suites on Linux (the reference
+# environment from CLAUDE.md), and a quick cross-platform check that the Python
+# wheel builds and imports on Linux, macOS and Windows. This catches packaging
+# breakage long before a release triggers the full cibuildwheel matrix in
+# publish.yml.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpp:
+    name: C++ core + tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libcurl4-openssl-dev python3-dev pybind11-dev
+
+      - name: Configure
+        run: cmake -S . -B build -DXAIURAG_BUILD_PYTHON=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: C++ tests
+        working-directory: build
+        run: ctest --output-on-failure
+
+      - name: Python tests
+        working-directory: python
+        run: python3 tests/test_python.py
+
+      - name: Offline demo smoke test
+        run: ./build/demo
+
+  wheel:
+    name: Wheel build + import (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install libcurl via vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vcpkg install curl:x64-windows
+          echo "CMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" >> "$GITHUB_ENV"
+          echo "VCPKG_TARGET_TRIPLET=x64-windows" >> "$GITHUB_ENV"
+          echo "$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin" >> "$GITHUB_PATH"
+
+      - name: Install libcurl (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
+      - name: Build and install the wheel
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export CMAKE_ARGS="-DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE -DVCPKG_TARGET_TRIPLET=$VCPKG_TARGET_TRIPLET"
+          fi
+          python -m pip install --upgrade pip
+          python -m pip install .
+
+      - name: Import check
+        run: python -c "import xaiurag; print(xaiurag.__version__); xaiurag.Client(':memory:')"

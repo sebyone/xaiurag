@@ -1,0 +1,110 @@
+# Build platform wheels + sdist for xaiurag and publish them to PyPI.
+#
+# xaiurag is a C++ extension (pybind11) that links libcurl, so wheels are built
+# with cibuildwheel on Linux, macOS and Windows; the curl dependency is handled
+# per platform in [tool.cibuildwheel] of pyproject.toml (and vcpkg below for
+# Windows). Publishing uses PyPI Trusted Publishing (OIDC) — no API token is
+# stored in the repository.
+#
+# Release flow:
+#   1. Bump the version in VERSION, CMakeLists.txt, pyproject.toml and
+#      python/bindings.cpp, add a CHANGELOG entry (see CLAUDE.md > Versioning).
+#   2. Tag and push:  git tag v0.9.0 && git push origin v0.9.0
+#   3. Publish a GitHub Release for that tag (or run this workflow manually).
+#
+# One-time setup on PyPI (https://pypi.org/manage/account/publishing/):
+#   add a "pending publisher" for project `xaiurag`, owner `sebyone`,
+#   repository `xaiurag`, workflow `publish.yml`, environment `pypi`.
+
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  # Allow a manual run from the Actions tab (e.g. to (re)build without a release).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build_wheels:
+    name: Wheels on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Enable building aarch64 Linux wheels under QEMU emulation.
+      - name: Set up QEMU (Linux arm64)
+        if: runner.os == 'Linux'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      # Provide libcurl to CMake's find_package(CURL) on Windows via vcpkg,
+      # and expose the toolchain file so the extension links against it.
+      - name: Install libcurl via vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          vcpkg install curl:x64-windows
+          echo "CMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" >> "$GITHUB_ENV"
+          echo "VCPKG_TARGET_TRIPLET=x64-windows" >> "$GITHUB_ENV"
+          # Put the curl DLLs on PATH so delvewheel can find and bundle them.
+          echo "$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin" >> "$GITHUB_PATH"
+
+      - name: Build wheels
+        uses: pypa/cibuildwheel@v2.21
+        env:
+          # Pass the vcpkg toolchain through to scikit-build-core's CMake call
+          # (ignored on Linux/macOS where the env vars are unset).
+          CIBW_ENVIRONMENT_WINDOWS: >-
+            CMAKE_ARGS="-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE} -DVCPKG_TARGET_TRIPLET=${VCPKG_TARGET_TRIPLET}"
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: ./wheelhouse/*.whl
+
+  build_sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build sdist
+        run: pipx run build --sdist
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: ./dist/*.tar.gz
+
+  publish:
+    name: Publish to PyPI
+    # Only publish on an actual release; a manual dispatch just builds/tests.
+    if: github.event_name == 'release'
+    needs: [build_wheels, build_sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/xaiurag/
+    permissions:
+      id-token: write  # required for Trusted Publishing (OIDC)
+    steps:
+      - name: Download all distributions
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        # Uses OIDC; no username/password or token needed once the PyPI
+        # trusted publisher is configured for this repo + workflow.

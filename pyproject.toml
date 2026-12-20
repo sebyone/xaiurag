@@ -19,6 +19,13 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
+# URLs rendered on the PyPI project page.
+[project.urls]
+Homepage = "https://github.com/sebyone/xaiurag"
+Repository = "https://github.com/sebyone/xaiurag"
+Changelog = "https://github.com/sebyone/xaiurag/blob/main/CHANGELOG.md"
+Issues = "https://github.com/sebyone/xaiurag/issues"
+
 [project.optional-dependencies]
 test = ["pytest>=7"]
 # In-process local models (no HTTP server): embeddings + reranking via BAAI's
@@ -37,3 +44,40 @@ CMAKE_BUILD_TYPE = "Release"
 # Ship the default INI inside the package so it can be found next to the module.
 [tool.scikit-build.wheel.force-include]
 "src/xaiurag.ini" = "xaiurag/xaiurag.ini"
+
+# ---------------------------------------------------------------------------
+# cibuildwheel: build portable, self-contained wheels on Linux/macOS/Windows.
+#
+# xaiurag's extension links libcurl, so every build environment must provide
+# the curl development files, and the repair step must bundle the shared curl
+# library into the wheel. The settings below do both per platform; the GitHub
+# Actions workflow in .github/workflows/publish.yml drives cibuildwheel.
+# ---------------------------------------------------------------------------
+[tool.cibuildwheel]
+# CPython only (the extension is a CPython C-API module via pybind11); skip
+# musllinux and 32-bit targets to keep the matrix to what users actually need.
+build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *_i686 *-win32"
+build-frontend = "build"
+# Import the freshly built wheel to prove the native module loads and its
+# bundled curl resolves, without needing any external service.
+test-command = "python -c \"import xaiurag; print(xaiurag.__version__); xaiurag.Client(':memory:')\""
+
+[tool.cibuildwheel.linux]
+# manylinux containers ship with yum/dnf; install the curl dev headers before
+# the build so find_package(CURL) succeeds. auditwheel then bundles libcurl.
+archs = ["x86_64", "aarch64"]
+before-all = "yum install -y libcurl-devel || dnf install -y libcurl-devel"
+
+[tool.cibuildwheel.macos]
+# macOS ships libcurl with the SDK, so no extra install is needed. Target a
+# baseline the hosted runners can produce; delocate bundles any non-system lib.
+archs = ["x86_64", "arm64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.15" }
+
+[tool.cibuildwheel.windows]
+# curl is provided via vcpkg in the workflow; point CMake at its toolchain and
+# use delvewheel (configured below) to bundle libcurl's DLLs into the wheel.
+archs = ["AMD64"]
+before-build = "pip install delvewheel"
+repair-wheel-command = "delvewheel repair -w {dest_dir} {wheel}"
