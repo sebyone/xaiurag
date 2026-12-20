@@ -80,4 +80,7 @@ environment = { MACOSX_DEPLOYMENT_TARGET = "10.15" }
 # use delvewheel (configured below) to bundle libcurl's DLLs into the wheel.
 archs = ["AMD64"]
 before-build = "pip install delvewheel"
-repair-wheel-command = "delvewheel repair -w {dest_dir} {wheel}"
+# Bundle libcurl.dll (and its deps) into the wheel. --add-path points delvewheel
+# at vcpkg's bin so it finds the curl DLLs regardless of PATH resolution order;
+# the workflow sets VCPKG_INSTALLATION_ROOT.
+repair-wheel-command = "delvewheel repair --add-path \"%VCPKG_INSTALLATION_ROOT%/installed/x64-windows/bin\" -w {dest_dir} {wheel}"
