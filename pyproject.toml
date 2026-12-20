@@ -64,10 +64,15 @@ build-frontend = "build"
 test-command = "python -c \"import xaiurag; print(xaiurag.__version__); xaiurag.Client(':memory:')\""
 
 [tool.cibuildwheel.linux]
-# manylinux containers ship with yum/dnf; install the curl dev headers before
-# the build so find_package(CURL) succeeds. auditwheel then bundles libcurl.
+# Use the manylinux_2_28 images (AlmaLinux 8) rather than the default
+# manylinux2014 ones: manylinux2014 is CentOS 7, now EOL, whose yum mirrors
+# return HTTP 403, so `yum install libcurl-devel` fails intermittently. On
+# AlmaLinux 8 the repos are live and `dnf install libcurl-devel` is reliable.
+# auditwheel then bundles libcurl into the wheel.
 archs = ["x86_64", "aarch64"]
-before-all = "yum install -y libcurl-devel || dnf install -y libcurl-devel"
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+before-all = "dnf install -y libcurl-devel"
 
 [tool.cibuildwheel.macos]
 # macOS ships libcurl with the SDK, so no extra install is needed. Target a

@@ -1,7 +1,11 @@
 # Builds the _xaiurag Python extension module via pybind11.
 # Invoked from the top-level CMakeLists when -DXAIURAG_BUILD_PYTHON=ON.
 
-find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
+# Ask only for Development.Module (ABI/headers to build a loadable module), NOT
+# the full Development component — the latter also hunts for libpython to link
+# against, which is absent in the manylinux wheel-build containers and makes the
+# configure step fail. scikit-build-core / pybind11 provide what's needed.
+find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
 
 # Locate pybind11 either as an installed CMake package or via `python -m pybind11`.
 find_package(pybind11 CONFIG QUIET)
