@@ -36,6 +36,7 @@ Developed by the **development team of Sebyone S.r.l.** —
 | Document | Contents |
 |---|---|
 | **This README** | Overview, prerequisites, supported environments, build & usage |
+| [`doc/xaiurag-setup.md`](doc/xaiurag-setup.md) | **Setup**: wiring the embedding & reranking connectors — injection vs autogen (config) |
 | [`doc/xaiurag-internals.md`](doc/xaiurag-internals.md) | Architecture & internals: binary store, indexes, SIMD, pipelines |
 | [`doc/xaiurag-refs-cpp.md`](doc/xaiurag-refs-cpp.md) | **C++ API reference** with examples |
 | [`doc/xaiurag-refs-python.md`](doc/xaiurag-refs-python.md) | **Python API reference** with examples |
@@ -854,6 +855,7 @@ xaiurag/
 │   ├── xaiurag.ini             # endpoint + index configuration (the component config)
 │   └── tests/test_xaiurag.cpp  # C++ tests (no framework)
 ├── doc/
+│   ├── xaiurag-setup.md           # setup: embedding/reranking connectors (injection vs autogen)
 │   ├── xaiurag-internals.md       # architecture & internals
 │   ├── xaiurag-refs-cpp.md        # C++ API reference
 │   └── xaiurag-refs-python.md     # Python API reference

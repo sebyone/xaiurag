@@ -25,6 +25,7 @@ using namespace xaiurag;
 - [Option structs](#option-structs)
 - [Index selection: `ClientOptions`](#index-selection-clientoptions)
 - [`Client`](#client)
+  - [Reranking (optional)](#reranking-optional)
   - [Stores](#stores)
   - [Files](#files)
   - [File batches](#file-batches)
@@ -254,6 +255,20 @@ std::string backend_version();          // diagnostics, e.g.
 // "xaiurag-binary-v1 (append-only binary store) / index: brute-force"
 ```
 
+### Reranking (optional)
+
+```cpp
+void set_reranker(std::shared_ptr<RerankClient> reranker);  // null ⇒ detach
+bool has_reranker() const;
+```
+
+Attach a `RerankClient` and `search()` re-orders its vector hits in-engine by
+`(query, content)` relevance, returning the top `max_results` in that order (the
+hit `score` becomes the rerank score). **Off by default**: with no reranker set,
+`search()` returns pure vector order — no behaviour change. Build one with
+`Config::make_rerank_client()` or `RerankClient(EndpointConfig, path)`. The
+reranker is shared and must outlive the `Client` while attached.
+
 ### Stores
 
 ```cpp
@@ -339,6 +354,11 @@ for (const auto& r : client.search(vs.id, so))
   std::printf("[%.3f] %-14s %s\n",
               r.score, r.filename.c_str(), r.content.substr(0, 60).c_str());
 ```
+
+With a reranker attached (see [Reranking](#reranking-optional)), `search()`
+fetches a wider candidate set, has the reranker re-order it, and returns the top
+`max_results` in that order — `score` is then the rerank score. `metadata_filter`
+and `score_threshold` apply at the vector stage either way.
 
 ---
 

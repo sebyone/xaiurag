@@ -22,6 +22,7 @@
 #include "xaiurag/xaiurag.hpp"
 
 #include "xaiurag/binary_store.hpp"
+#include "xaiurag/providers.hpp"   // RerankClient, for the optional in-engine rerank
 #include "xaiurag/vector_index.hpp"
 
 #include <algorithm>
@@ -220,6 +221,7 @@ bool newer(const Rec* a, const Rec* b) {
 struct Client::Impl {
   std::unique_ptr<BinaryStore> store;
   std::shared_ptr<Embedder> embedder;
+  std::shared_ptr<RerankClient> reranker;  // optional; null => no rerank in search()
   ClientOptions options;
 
   // One in-memory vector index per store, built from persisted embeddings.
@@ -295,6 +297,12 @@ Client::Client(const std::string& db_path, std::shared_ptr<Embedder> embedder,
 }
 
 Client::~Client() = default;
+
+void Client::set_reranker(std::shared_ptr<RerankClient> reranker) {
+  impl_->reranker = std::move(reranker);
+}
+
+bool Client::has_reranker() const { return impl_->reranker != nullptr; }
 
 std::string Client::backend_version() {
   const char* idx = (impl_->options.index == IndexType::kHnsw)
@@ -520,8 +528,13 @@ std::vector<SearchResult> Client::search(const std::string& store_id,
   std::vector<Neighbor> neighbors = idx->search(qv[0].data(), fetch);
   if (neighbors.empty()) return {};
 
+  // With a reranker attached, keep a wider candidate set (up to `fetch`) and let
+  // the reranker pick the final top-k; without one, stop at k in vector order.
+  const bool rerank = impl_->reranker != nullptr;
+  const int want = rerank ? (int)neighbors.size() : k;
+
   std::vector<SearchResult> out;
-  out.reserve(k);
+  out.reserve(want);
   for (const Neighbor& nb : neighbors) {
     const ChunkRec* c = impl_->store->get_chunk(nb.id);
     if (!c) continue;  // chunk deleted; skip
@@ -544,8 +557,36 @@ std::vector<SearchResult> Client::search(const std::string& store_id,
     if (opts.score_threshold && r.score < *opts.score_threshold) continue;
 
     out.push_back(std::move(r));
-    if ((int)out.size() >= k) break;
+    if ((int)out.size() >= want) break;
   }
+
+  // Optional in-engine rerank: re-order the candidate set by (query, content)
+  // relevance and keep the top-k. If the reranker fails, fall back to vector
+  // order (a rerank is a refinement, not a gate). This is the ONLY place rerank
+  // lives — callers get already-reranked results from search(), nothing above
+  // the store re-ranks.
+  if (rerank && !out.empty()) {
+    try {
+      std::vector<std::string> docs;
+      docs.reserve(out.size());
+      for (const SearchResult& r : out) docs.push_back(r.content);
+      std::vector<RerankHit> hits = impl_->reranker->rerank(opts.query, docs, k);
+      std::vector<SearchResult> reordered;
+      reordered.reserve(std::min<int>(k, (int)hits.size()));
+      for (const RerankHit& h : hits) {
+        if (h.index < 0 || h.index >= (int)out.size()) continue;
+        SearchResult r = out[h.index];
+        r.score = h.score;  // expose the rerank score to the caller
+        reordered.push_back(std::move(r));
+        if ((int)reordered.size() >= k) break;
+      }
+      if (!reordered.empty()) return reordered;
+    } catch (const std::exception&) {
+      // keep vector order below
+    }
+  }
+
+  if ((int)out.size() > k) out.resize(k);
   return out;
 }
 

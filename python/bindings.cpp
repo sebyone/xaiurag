@@ -184,6 +184,15 @@ PYBIND11_MODULE(_xaiurag, m) {
            "Embedder or leave None for the built-in LocalEmbedder(256).")
       .def("backend_version", &Client::backend_version)
 
+      // optional in-engine reranker
+      .def("set_reranker", &Client::set_reranker, py::arg("reranker"),
+           py::keep_alive<1, 2>(),  // keep the reranker alive while attached
+           "Attach a RerankClient so search() re-orders hits in-engine (pass "
+           "None to detach). Off by default: with none set, search() returns "
+           "pure vector order. Config.make_rerank_client() builds one.")
+      .def("has_reranker", &Client::has_reranker,
+           "Whether a reranker is attached (search() will re-order).")
+
       // stores
       .def(
           "create_store",
@@ -394,5 +403,5 @@ PYBIND11_MODULE(_xaiurag, m) {
           py::arg("db_path"), py::arg("embedder_name") = "",
           py::keep_alive<0, 1>());
 
-  m.attr("__version__") = "0.8.23";
+  m.attr("__version__") = "0.9.0";
 }

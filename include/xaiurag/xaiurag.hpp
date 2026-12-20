@@ -36,6 +36,11 @@
 
 namespace xaiurag {
 
+// Declared in providers.hpp. A Client may hold one to re-rank search() results
+// in-engine; forward-declared here so callers don't have to include providers.hpp
+// unless they build one.
+class RerankClient;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -253,7 +258,23 @@ class Client {
                                                 const std::string& batch_id,
                                                 const ListParams& params = {});
 
+  // --- Reranking (optional) ---
+  // Attach a reranker so search() re-orders its vector hits in-engine, the same
+  // way an external cross-encoder would. The reranker is OFF by default: with
+  // none set, search() returns pure vector order (unchanged behaviour). Pass
+  // nullptr to detach. The reranker is shared and must outlive the Client while
+  // set. Config::make_rerank_client() builds one from the [rerank] profile.
+  void set_reranker(std::shared_ptr<RerankClient> reranker);
+
+  // Whether a reranker is currently attached (search() will re-order).
+  bool has_reranker() const;
+
   // --- Search ---
+  // When a reranker is attached, search() fetches a wider candidate set, asks the
+  // reranker to re-order it by (query, content) relevance, and returns the top
+  // max_results in that order (score becomes the rerank score). Without one, it
+  // returns vector-similarity order. Metadata filter and score_threshold apply to
+  // the vector stage in both cases.
   std::vector<SearchResult> search(const std::string& store_id,
                                    const SearchOptions& opts);
 

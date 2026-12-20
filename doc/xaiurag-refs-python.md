@@ -23,6 +23,7 @@ import xaiurag
 - [Quick start](#quick-start)
 - [Exceptions](#exceptions)
 - [`Client`](#client)
+  - [Reranking (optional)](#reranking-optional)
   - [Stores](#stores)
   - [Files](#files)
   - [File batches](#file-batches)
@@ -41,7 +42,7 @@ import xaiurag
 # from the repo root, inside your environment
 pip install .
 # or install a built wheel
-pip install dist/xaiurag-0.8.23-*.whl
+pip install dist/xaiurag-0.9.0-*.whl
 ```
 
 Requires a C++17 toolchain, CMake ≥ 3.16, `pybind11`, and libcurl dev headers at
@@ -50,7 +51,7 @@ database runtime dependency**.
 
 ```python
 import xaiurag
-print(xaiurag.__version__)                       # "0.8.23"
+print(xaiurag.__version__)                       # "0.9.0"
 c = xaiurag.Client(":memory:")
 print(c.backend_version())
 # xaiurag-binary-v1 (append-only binary store) / index: brute-force
@@ -109,6 +110,20 @@ Client(db_path: str,
 ```python
 client.backend_version() -> str
 ```
+
+### Reranking (optional)
+
+```python
+client.set_reranker(reranker: RerankClient | None) -> None
+client.has_reranker() -> bool
+```
+
+- `set_reranker` attaches a `RerankClient` so `search()` re-orders its hits
+  in-engine by `(query, content)` relevance; pass `None` to detach. **Off by
+  default** — with no reranker, `search()` returns pure vector order. Build one
+  with `Config().make_rerank_client()` or `RerankClient(EndpointConfig(...))`.
+  The reranker is kept alive for as long as it is attached.
+- `has_reranker` reports whether one is attached.
 
 ### Stores
 
@@ -184,6 +199,12 @@ hits = client.search(vs.id, "learning and layers",
 for h in hits:
     print(f"{h.score:.3f}  {h.filename}  {h.content[:60]}")
 ```
+
+When a reranker is attached (see [Reranking](#reranking-optional)), `search()`
+fetches a wider candidate set, has the reranker re-order it, and returns the top
+`max_results` in that order — `score` is then the rerank score. `metadata_filter`
+and `score_threshold` still apply at the vector stage. With no reranker, results
+are in vector-similarity order.
 
 ---
 

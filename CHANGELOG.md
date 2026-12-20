@@ -9,7 +9,24 @@ The current version is also kept in [`VERSION`](VERSION), `CMakeLists.txt`,
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-20
+
 ### Added
+- **In-engine reranking on `Client`.** `Client::set_reranker(std::shared_ptr<RerankClient>)`
+  attaches an optional reranker; `search()` then fetches a wider candidate set,
+  re-orders it by `(query, content)` relevance and returns the top `max_results`
+  in that order (the hit `score` becomes the rerank score). `has_reranker()`
+  reports whether one is attached. Mirrored in the Python binding
+  (`Client.set_reranker`, `Client.has_reranker`), with `keep_alive` so the
+  reranker outlives the client. **Off by default and fully optional**: with no
+  reranker set, `search()` returns pure vector order, exactly as before — no
+  behaviour change for existing callers. Reranking now lives *inside* the engine,
+  so callers never re-rank above the store; build the reranker with
+  `Config::make_rerank_client()` or `RerankClient(EndpointConfig, path)`.
+- `doc/xaiurag-setup.md` — setup guide for wiring the embedding and reranking
+  connectors: injection vs autogen (from `xaiurag.ini` / env), in C++ and Python.
+
+### Added (earlier, unreleased)
 - `extra/server/` — per-hardware install/serve/systemd scripts for a single
   Infinity server hosting both the embedding and reranking models, with profiles
   for **NVIDIA V100** (fp16), **RTX** Ampere/Ada (bf16), **A100/H100** (bf16,
