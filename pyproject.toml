@@ -54,10 +54,13 @@ CMAKE_BUILD_TYPE = "Release"
 # Actions workflow in .github/workflows/publish.yml drives cibuildwheel.
 # ---------------------------------------------------------------------------
 [tool.cibuildwheel]
-# CPython only (the extension is a CPython C-API module via pybind11); skip
-# musllinux and 32-bit targets to keep the matrix to what users actually need.
+# CPython 3.9–3.13 only. The extension is a CPython C-API module via pybind11
+# and does NOT declare itself free-threading-safe, so a free-threaded (cpXYt)
+# build re-enables the GIL and warns on every import — those builds are skipped
+# below rather than shipped. Also skip musllinux and 32-bit to keep the matrix
+# to what users actually need.
 build = "cp39-* cp310-* cp311-* cp312-* cp313-*"
-skip = "*-musllinux_* *_i686 *-win32"
+skip = "*-musllinux_* *_i686 *-win32 *t-*"
 build-frontend = "build"
 # Import the freshly built wheel to prove the native module loads and its
 # bundled curl resolves, without needing any external service.

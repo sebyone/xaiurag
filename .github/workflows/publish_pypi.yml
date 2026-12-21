@@ -14,7 +14,11 @@
 #
 # One-time setup on PyPI (https://pypi.org/manage/account/publishing/):
 #   add a "pending publisher" for project `xaiurag`, owner `sebyone`,
-#   repository `xaiurag`, workflow `publish.yml`, environment `pypi`.
+#   repository `xaiurag`, workflow `publish_pypi.yml`, environment `pypi`.
+#
+# Which Python versions / archs are built comes entirely from
+# [tool.cibuildwheel] in pyproject.toml (CPython 3.9–3.13, no free-threaded),
+# so this workflow and local `./build_docker.sh wheels` stay in lock-step.
 
 name: Publish to PyPI
 
@@ -58,7 +62,7 @@ jobs:
           echo "$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin" >> "$GITHUB_PATH"
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.21
+        uses: pypa/cibuildwheel@v4.4
         env:
           # Pass the vcpkg toolchain through to scikit-build-core's CMake call
           # (ignored on Linux/macOS where the env vars are unset).

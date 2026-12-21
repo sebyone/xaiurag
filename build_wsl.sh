@@ -8,29 +8,21 @@
 # Dedicated to the public domain (CC0 1.0); no warranty. See LICENSE at the
 # repository root for the full dedication.
 
-# One-shot build + test driver intended to run inside WSL2 (Ubuntu).
-# Usage (from Windows PowerShell):
-#   wsl -d Ubuntu -e bash -lc "cd /mnt/e/xaiurag/xaiurag && ./build_wsl.sh"
+# ---------------------------------------------------------------------------
+# build_wsl.sh — backwards-compatible shim.
+#
+# The build/test driver now runs inside Docker containers (the same
+# manylinux_2_28 image the release wheels ship from), so results no longer
+# depend on the host or WSL toolchain. This script just forwards to
+# build_docker.sh so existing muscle memory / CI invocations keep working.
+#
+# Use build_docker.sh directly going forward:
+#   ./build_docker.sh            # test, then build wheels
+#   ./build_docker.sh test       # C++ core + C++/Python tests in a container
+#   ./build_docker.sh wheels     # manylinux wheels via cibuildwheel
+# ---------------------------------------------------------------------------
 set -euo pipefail
-
-# Script lives in the repo root; run everything from there.
 HERE="$(cd "$(dirname "$0")" && pwd)"
-cd "$HERE"
 
-# The binary store (src/binary_store.cpp) and HNSW/brute-force indexes are all
-# in-repo; there is no database or vendored dependency to fetch.
-
-# Configure + build C++ core, tests, examples, and the Python module.
-export PATH="$HOME/.local/bin:$PATH"
-cmake -S . -B build -DXAIURAG_BUILD_PYTHON=ON
-cmake --build build -j"$(nproc)"
-
-# 3. Run the C++ tests.
-echo "== C++ tests =="
-( cd build && ctest --output-on-failure )
-
-# 4. Run the Python tests against the freshly built module.
-echo "== Python tests =="
-( cd python && python3 tests/test_python.py )
-
-echo "All good. Try: ./build/demo"
+echo "note: build_wsl.sh now delegates to build_docker.sh (containerized build)." >&2
+exec "$HERE/build_docker.sh" "$@"

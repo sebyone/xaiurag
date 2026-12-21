@@ -61,7 +61,7 @@ jobs:
       # pyproject imports the repaired wheel, so a broken manylinux build fails
       # here rather than at release time.
       - name: Build wheel with cibuildwheel
-        uses: pypa/cibuildwheel@v2.21
+        uses: pypa/cibuildwheel@v4.4
         env:
           CIBW_BUILD: "cp312-*"
           CIBW_ARCHS_LINUX: "x86_64"
