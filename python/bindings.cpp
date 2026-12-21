@@ -66,6 +66,10 @@ PYBIND11_MODULE(_xaiurag, m) {
       py::set_error(exc_nf, e.what());
     } catch (const Error& e) {
       py::set_error(exc_base, e.what());
+    } catch (const StoreError& e) {
+      // Store-level failures (bad magic, cannot open/save) still surface as
+      // XaiuragError, not a bare RuntimeError.
+      py::set_error(exc_base, e.what());
     }
   });
 
@@ -158,6 +162,25 @@ PYBIND11_MODULE(_xaiurag, m) {
       .def("__repr__", [](const FileBatch& b) {
         return "<FileBatch id=" + b.id + " " + std::to_string(b.completed) +
                "/" + std::to_string(b.total) + " done>";
+      });
+
+  py::class_<StoreStats>(m, "StoreStats",
+      "Storage statistics for a Client's knowledge file. Use to decide when to "
+      "vacuum() (reclaimable_bytes large) or back up/export.")
+      .def_readonly("file_backed", &StoreStats::file_backed)
+      .def_readonly("path", &StoreStats::path)
+      .def_readonly("file_bytes", &StoreStats::file_bytes)
+      .def_readonly("store_count", &StoreStats::store_count)
+      .def_readonly("file_count", &StoreStats::file_count)
+      .def_readonly("chunk_count", &StoreStats::chunk_count)
+      .def_readonly("batch_count", &StoreStats::batch_count)
+      .def_readonly("reclaimable_bytes", &StoreStats::reclaimable_bytes)
+      .def("__repr__", [](const StoreStats& s) {
+        return "<StoreStats file_bytes=" + std::to_string(s.file_bytes) +
+               " stores=" + std::to_string(s.store_count) +
+               " files=" + std::to_string(s.file_count) +
+               " chunks=" + std::to_string(s.chunk_count) +
+               " reclaimable=" + std::to_string(s.reclaimable_bytes) + ">";
       });
 
   py::class_<SearchResult>(m, "SearchResult")
@@ -309,7 +332,29 @@ PYBIND11_MODULE(_xaiurag, m) {
           },
           py::arg("store_id"), py::arg("query"), py::arg("max_results") = 10,
           py::arg("metadata_filter") = Metadata{},
-          py::arg("score_threshold") = py::none());
+          py::arg("score_threshold") = py::none())
+
+      // knowledge-file management
+      .def("stats", &Client::stats,
+           "Storage statistics (sizes, live record counts, reclaimable bytes).")
+      .def("vacuum", &Client::vacuum,
+           "Compact the knowledge file in place, dropping deleted/overwritten "
+           "records. No-op for a ':memory:' client.")
+      .def("reset", &Client::reset,
+           "Empty EVERYTHING: delete all stores/files/chunks/batches, drop "
+           "every in-memory index, and truncate the knowledge file to its "
+           "header. Irreversible — back up or export first.")
+      .def("backup", &Client::backup, py::arg("dest_path"),
+           "Write a compacted native-format snapshot to dest_path (a backup "
+           "that reopens as a Client). Overwrites dest_path.")
+      .def("export_jsonl", &Client::export_jsonl, py::arg("store_id"),
+           "Export one store (metadata, files, chunks, embeddings) as a "
+           "portable JSON Lines string.")
+      .def("import_jsonl", &Client::import_jsonl, py::arg("jsonl"),
+           py::arg("into_store_id") = "",
+           "Import a JSONL export, adding records with fresh IDs. With no "
+           "into_store_id a new store is created and its id returned; "
+           "otherwise records merge into that store. Returns the store id.");
 
   // --- Network-backed providers -------------------------------------------
   py::class_<EndpointConfig>(m, "EndpointConfig")
@@ -403,5 +448,5 @@ PYBIND11_MODULE(_xaiurag, m) {
           py::arg("db_path"), py::arg("embedder_name") = "",
           py::keep_alive<0, 1>());
 
-  m.attr("__version__") = "0.9.0";
+  m.attr("__version__") = "0.10.0";
 }

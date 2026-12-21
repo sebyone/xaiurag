@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "xaiurag"
-version = "0.9.0"
+version = "0.10.0"
 description = "Synchronous embedded vector store with a custom binary store and standalone brute-force/HNSW indexes, shaped after the OpenAI Vector Stores API."
 readme = "README.md"
 requires-python = ">=3.9"

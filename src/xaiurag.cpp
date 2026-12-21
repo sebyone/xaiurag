@@ -29,6 +29,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -56,6 +57,202 @@ void l2_normalize(std::vector<float>& v) {
   n = std::sqrt(n);
   if (n > 0) for (float& x : v) x = (float)(x / n);
 }
+
+// ---------------------------------------------------------------------------
+// Minimal JSON for the JSONL export/import format. Self-contained (no JSON
+// dependency, in keeping with xaiurag's no-vendored-source rule). It only has
+// to round-trip the fixed export schema below, not arbitrary JSON.
+// ---------------------------------------------------------------------------
+namespace json {
+
+// Escape a UTF-8 string into a JSON string body (without the surrounding quotes).
+std::string esc(const std::string& s) {
+  std::string o;
+  o.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':  o += "\\\""; break;
+      case '\\': o += "\\\\"; break;
+      case '\n': o += "\\n";  break;
+      case '\r': o += "\\r";  break;
+      case '\t': o += "\\t";  break;
+      case '\b': o += "\\b";  break;
+      case '\f': o += "\\f";  break;
+      default:
+        if (c < 0x20) {  // other control chars -> \u00XX
+          static const char* hex = "0123456789abcdef";
+          o += "\\u00";
+          o += hex[(c >> 4) & 0xF];
+          o += hex[c & 0xF];
+        } else {
+          o += (char)c;
+        }
+    }
+  }
+  return o;
+}
+
+// Format a float losslessly (round-trippable) using the shortest form that
+// parses back exactly. We use max precision; parsing uses std::strtof.
+std::string num(float f) {
+  std::ostringstream os;
+  os.precision(9);  // 9 significant digits round-trips any float32
+  os << f;
+  return os.str();
+}
+
+// --- tiny scanning parser over one JSON object (one export line) ----------
+struct Parser {
+  const char* p;
+  const char* end;
+  bool ok = true;
+  explicit Parser(const std::string& s) : p(s.data()), end(s.data() + s.size()) {}
+
+  void skip_ws() { while (p < end && (*p==' '||*p=='\t'||*p=='\r'||*p=='\n')) ++p; }
+  bool eat(char c) { skip_ws(); if (p < end && *p == c) { ++p; return true; } ok = false; return false; }
+  char peek() { skip_ws(); return p < end ? *p : '\0'; }
+
+  std::string str() {  // expects a JSON string; returns its decoded value
+    std::string out;
+    skip_ws();
+    if (p >= end || *p != '"') { ok = false; return out; }
+    ++p;
+    while (p < end && *p != '"') {
+      char c = *p++;
+      if (c == '\\' && p < end) {
+        char e = *p++;
+        switch (e) {
+          case '"':  out += '"';  break;
+          case '\\': out += '\\'; break;
+          case '/':  out += '/';  break;
+          case 'n':  out += '\n'; break;
+          case 'r':  out += '\r'; break;
+          case 't':  out += '\t'; break;
+          case 'b':  out += '\b'; break;
+          case 'f':  out += '\f'; break;
+          case 'u': {
+            if (end - p < 4) { ok = false; return out; }
+            int cp = 0;
+            for (int i = 0; i < 4; ++i) {
+              char h = *p++;
+              cp <<= 4;
+              if (h >= '0' && h <= '9') cp |= h - '0';
+              else if (h >= 'a' && h <= 'f') cp |= h - 'a' + 10;
+              else if (h >= 'A' && h <= 'F') cp |= h - 'A' + 10;
+              else { ok = false; return out; }
+            }
+            // Encode the (BMP) code point as UTF-8. The exporter only emits
+            // \u00XX for control chars, so a simple encoder suffices.
+            if (cp < 0x80) out += (char)cp;
+            else if (cp < 0x800) {
+              out += (char)(0xC0 | (cp >> 6));
+              out += (char)(0x80 | (cp & 0x3F));
+            } else {
+              out += (char)(0xE0 | (cp >> 12));
+              out += (char)(0x80 | ((cp >> 6) & 0x3F));
+              out += (char)(0x80 | (cp & 0x3F));
+            }
+            break;
+          }
+          default: ok = false; return out;
+        }
+      } else {
+        out += c;
+      }
+    }
+    if (p < end && *p == '"') ++p; else ok = false;
+    return out;
+  }
+
+  int64_t integer() {
+    skip_ws();
+    const char* s = p;
+    while (p < end && (*p=='-'||*p=='+'||(*p>='0'&&*p<='9'))) ++p;
+    if (s == p) { ok = false; return 0; }
+    return std::strtoll(std::string(s, p).c_str(), nullptr, 10);
+  }
+
+  // Parse a JSON array of numbers into a float vector.
+  std::vector<float> float_array() {
+    std::vector<float> v;
+    if (!eat('[')) return v;
+    skip_ws();
+    if (peek() == ']') { ++p; return v; }
+    while (ok) {
+      skip_ws();
+      const char* s = p;
+      while (p < end && (*p=='-'||*p=='+'||*p=='.'||*p=='e'||*p=='E'||(*p>='0'&&*p<='9'))) ++p;
+      if (s == p) { ok = false; break; }
+      v.push_back(std::strtof(std::string(s, p).c_str(), nullptr));
+      skip_ws();
+      if (p < end && *p == ',') { ++p; continue; }
+      if (p < end && *p == ']') { ++p; break; }
+      ok = false; break;
+    }
+    return v;
+  }
+
+  // Parse a JSON object of string->string into a KeyValues map.
+  Metadata string_map() {
+    Metadata m;
+    if (!eat('{')) return m;
+    skip_ws();
+    if (peek() == '}') { ++p; return m; }
+    while (ok) {
+      std::string k = str();
+      if (!eat(':')) break;
+      std::string val = str();
+      if (ok) m[k] = val;
+      skip_ws();
+      if (p < end && *p == ',') { ++p; continue; }
+      if (p < end && *p == '}') { ++p; break; }
+      ok = false; break;
+    }
+    return m;
+  }
+
+  // Advance to the value of a given top-level key in the current object. The
+  // export lines are flat objects, so a linear scan for "key": is enough.
+  // Leaves p just after the ':' of that key. Returns false if not found.
+  bool seek_key(const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    std::string hay(p, end);
+    size_t pos = hay.find(needle);
+    if (pos == std::string::npos) return false;
+    const char* kp = p + pos + needle.size();
+    // skip whitespace then ':'
+    while (kp < end && (*kp==' '||*kp=='\t')) ++kp;
+    if (kp >= end || *kp != ':') return false;
+    p = kp + 1;
+    return true;
+  }
+};
+
+// Emit one JSON key:"string" pair into a stream buffer.
+void kv_str(std::string& o, const char* k, const std::string& v, bool first=false) {
+  if (!first) o += ',';
+  o += '"'; o += k; o += "\":\""; o += esc(v); o += '"';
+}
+void kv_int(std::string& o, const char* k, int64_t v) {
+  o += ",\""; o += k; o += "\":"; o += std::to_string(v);
+}
+void kv_map(std::string& o, const char* k, const Metadata& m) {
+  o += ",\""; o += k; o += "\":{";
+  bool first = true;
+  for (const auto& [mk, mv] : m) {
+    if (!first) o += ',';
+    o += '"'; o += esc(mk); o += "\":\""; o += esc(mv); o += '"';
+    first = false;
+  }
+  o += '}';
+}
+void kv_vec(std::string& o, const char* k, const std::vector<float>& v) {
+  o += ",\""; o += k; o += "\":[";
+  for (size_t i = 0; i < v.size(); ++i) { if (i) o += ','; o += num(v[i]); }
+  o += ']';
+}
+
+}  // namespace json
 }  // namespace
 
 // ===========================================================================
@@ -309,6 +506,200 @@ std::string Client::backend_version() {
                         ? "hnsw(pgvector-style)" : "brute-force";
   return impl_->store->format_version() + " (append-only binary store) / index: " +
          idx;
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge-file management: stats, vacuum, backup, export/import
+// ---------------------------------------------------------------------------
+
+StoreStats Client::stats() const {
+  StoreStats s;
+  s.file_backed = impl_->store->file_backed();
+  s.path = impl_->store->path();
+  s.file_bytes = impl_->store->file_bytes();
+  s.store_count = impl_->store->store_count();
+  s.file_count = impl_->store->file_count();
+  s.chunk_count = impl_->store->chunk_count();
+  s.batch_count = impl_->store->batch_count();
+  if (s.file_backed) {
+    int64_t reclaim = s.file_bytes - impl_->store->compacted_bytes();
+    s.reclaimable_bytes = reclaim > 0 ? reclaim : 0;
+  }
+  return s;
+}
+
+void Client::vacuum() { impl_->store->compact(); }
+
+void Client::reset() {
+  impl_->indexes.clear();   // drop every cached vector index
+  impl_->store->reset();    // empty the store (truncate file to header / clear RAM)
+}
+
+void Client::backup(const std::string& dest_path) {
+  impl_->store->save_to(dest_path);
+}
+
+// The JSONL schema (one object per line):
+//   {"type":"store","id":...,"name":...,"embedding_model":...,"dimension":N,
+//    "created_at":T,"metadata":{...}}
+//   {"type":"file","id":...,"filename":...,"status":...,"created_at":T,
+//    "chunk_count":N,"last_error":...,"metadata":{...}}
+//   {"type":"chunk","file_id":...,"chunk_index":N,"content":...,
+//    "embedding":[...]}
+// The header "store" line comes first, then each file followed by its chunks.
+std::string Client::export_jsonl(const std::string& store_id) {
+  const StoreRec* s = impl_->store->get_store(store_id);
+  if (!s) throw NotFound("vector store not found: " + store_id);
+
+  std::string out;
+  // store header
+  {
+    std::string o = "{";
+    json::kv_str(o, "type", "store", /*first=*/true);
+    json::kv_str(o, "id", s->id);
+    json::kv_str(o, "name", s->name);
+    json::kv_str(o, "embedding_model", s->embedding_model);
+    json::kv_int(o, "dimension", s->dimension);
+    json::kv_int(o, "created_at", s->created_at);
+    json::kv_map(o, "metadata", s->metadata);
+    o += "}\n";
+    out += o;
+  }
+  // group chunks by file for stable, file-then-chunks ordering
+  std::unordered_map<std::string, std::vector<const ChunkRec*>> by_file;
+  for (const ChunkRec* c : impl_->store->chunks_of_store(store_id))
+    by_file[c->file_id].push_back(c);
+  for (auto& [_, v] : by_file)
+    std::sort(v.begin(), v.end(),
+              [](const ChunkRec* a, const ChunkRec* b) {
+                return a->chunk_index < b->chunk_index;
+              });
+
+  for (const FileRec* f : impl_->store->files_of_store(store_id)) {
+    std::string o = "{";
+    json::kv_str(o, "type", "file", /*first=*/true);
+    json::kv_str(o, "id", f->id);
+    json::kv_str(o, "filename", f->filename);
+    json::kv_str(o, "status", f->status);
+    json::kv_int(o, "created_at", f->created_at);
+    json::kv_int(o, "chunk_count", f->chunk_count);
+    json::kv_str(o, "last_error", f->last_error);
+    json::kv_map(o, "metadata", f->metadata);
+    o += "}\n";
+    out += o;
+
+    auto it = by_file.find(f->id);
+    if (it == by_file.end()) continue;
+    for (const ChunkRec* c : it->second) {
+      std::string co = "{";
+      json::kv_str(co, "type", "chunk", /*first=*/true);
+      json::kv_str(co, "file_id", f->id);
+      json::kv_int(co, "chunk_index", c->chunk_index);
+      json::kv_str(co, "content", c->content);
+      json::kv_vec(co, "embedding", c->embedding);
+      co += "}\n";
+      out += co;
+    }
+  }
+  return out;
+}
+
+std::string Client::import_jsonl(const std::string& jsonl,
+                                 const std::string& into_store_id) {
+  // First pass over the header line to learn the source store, so we can
+  // create or validate the destination before importing files/chunks.
+  std::istringstream in(jsonl);
+  std::string line;
+
+  std::string dest_id = into_store_id;
+  int src_dimension = -1;
+
+  // Map from source file id -> freshly created destination file id, so chunks
+  // (which reference file_id) land under the right new file.
+  std::unordered_map<std::string, std::string> file_id_map;
+
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    json::Parser hp(line);
+    if (!hp.seek_key("type")) continue;
+    std::string type = hp.str();
+    if (!hp.ok) throw Error("import_jsonl: malformed line (type)");
+
+    if (type == "store") {
+      json::Parser p(line);
+      std::string name, model, meta_src;
+      Metadata metadata;
+      int dimension = 0;
+      if (p.seek_key("name")) name = p.str();
+      if (p.seek_key("embedding_model")) model = p.str();
+      { json::Parser pp(line); if (pp.seek_key("dimension")) dimension = (int)pp.integer(); }
+      { json::Parser pp(line); if (pp.seek_key("metadata")) metadata = pp.string_map(); }
+      src_dimension = dimension;
+
+      if (dest_id.empty()) {
+        // Create a new store mirroring the export's identity.
+        StoreRec s;
+        s.id = gen_id("vs_");
+        s.name = name;
+        s.embedding_model = model.empty() ? impl_->embedder->model() : model;
+        s.dimension = dimension ? dimension : impl_->embedder->dimension();
+        s.created_at = now_seconds();
+        s.metadata = metadata;
+        impl_->store->put_store(s);
+        dest_id = s.id;
+      } else {
+        const StoreRec* d = impl_->store->get_store(dest_id);
+        if (!d) throw NotFound("import target store not found: " + dest_id);
+        if (dimension && d->dimension && dimension != d->dimension)
+          throw Error("import_jsonl: dimension mismatch (export " +
+                      std::to_string(dimension) + " vs store " +
+                      std::to_string(d->dimension) + ")");
+      }
+    } else if (type == "file") {
+      if (dest_id.empty())
+        throw Error("import_jsonl: file line before store header");
+      json::Parser p(line);
+      FileRec f;
+      std::string src_id;
+      { json::Parser pp(line); if (pp.seek_key("id")) src_id = pp.str(); }
+      f.id = gen_id("file_");
+      f.store_id = dest_id;
+      { json::Parser pp(line); if (pp.seek_key("filename")) f.filename = pp.str(); }
+      { json::Parser pp(line); if (pp.seek_key("status")) f.status = pp.str(); }
+      { json::Parser pp(line); if (pp.seek_key("created_at")) f.created_at = pp.integer(); }
+      { json::Parser pp(line); if (pp.seek_key("chunk_count")) f.chunk_count = (int)pp.integer(); }
+      { json::Parser pp(line); if (pp.seek_key("last_error")) f.last_error = pp.str(); }
+      { json::Parser pp(line); if (pp.seek_key("metadata")) f.metadata = pp.string_map(); }
+      if (f.created_at == 0) f.created_at = now_seconds();
+      impl_->store->put_file(f);
+      if (!src_id.empty()) file_id_map[src_id] = f.id;
+    } else if (type == "chunk") {
+      if (dest_id.empty())
+        throw Error("import_jsonl: chunk line before store header");
+      std::string src_file_id;
+      { json::Parser pp(line); if (pp.seek_key("file_id")) src_file_id = pp.str(); }
+      auto it = file_id_map.find(src_file_id);
+      if (it == file_id_map.end()) continue;  // orphan chunk: skip
+      ChunkRec c;
+      c.id = impl_->store->next_chunk_id();
+      c.file_id = it->second;
+      c.store_id = dest_id;
+      { json::Parser pp(line); if (pp.seek_key("chunk_index")) c.chunk_index = (int)pp.integer(); }
+      { json::Parser pp(line); if (pp.seek_key("content")) c.content = pp.str(); }
+      { json::Parser pp(line); if (pp.seek_key("embedding")) c.embedding = pp.float_array(); }
+      impl_->store->put_chunk(c);
+    }
+    // unknown types are ignored (forward-compat)
+  }
+
+  if (dest_id.empty())
+    throw Error("import_jsonl: no store header found in input");
+
+  // Drop any cached index for the destination so search() rebuilds it with the
+  // imported chunks included.
+  impl_->drop_index(dest_id);
+  impl_->store->flush();
+  return dest_id;
 }
 
 VectorStore Client::create_store(const CreateStoreOptions& opts) {

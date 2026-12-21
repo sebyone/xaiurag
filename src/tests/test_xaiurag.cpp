@@ -279,6 +279,140 @@ int main() {
   for (size_t i = 0; i < a[0].size(); ++i) if (a[0][i] != b[0][i]) same = false;
   CHECK(same);
 
+  // --- knowledge-file management: stats, vacuum, backup, export/import ---
+  {
+    const std::string path = "test_mgmt.db";
+    std::remove(path.c_str());
+    std::string vsid;
+    {
+      Client c(path);
+      VectorStore v = c.create_store({});
+      vsid = v.id;
+      AddFileOptions a; a.filename = "cats.txt";
+      a.content = "cats purr softly and hunt mice in the night";
+      c.add_file(v.id, a);
+      AddFileOptions b; b.filename = "rockets.txt";
+      b.content = "rockets reach orbit with powerful thrust";
+      c.add_file(v.id, b);
+
+      // stats: file-backed, counts reflect what we added.
+      StoreStats st = c.stats();
+      CHECK(st.file_backed);
+      CHECK_EQ(st.store_count, 1);
+      CHECK_EQ(st.file_count, 2);
+      CHECK(st.chunk_count >= 2);
+      CHECK(st.file_bytes > 0);
+
+      // Create garbage to reclaim: add then delete a file, so tombstones exist.
+      AddFileOptions junk; junk.filename = "junk.txt"; junk.content = "temporary filler text to be removed";
+      VectorStoreFile jf = c.add_file(v.id, junk);
+      c.delete_file(v.id, jf.id);
+      StoreStats before = c.stats();
+      CHECK(before.reclaimable_bytes > 0);     // deletes left reclaimable space
+      int64_t sz_before = before.file_bytes;
+
+      // vacuum shrinks the file and clears reclaimable space.
+      c.vacuum();
+      StoreStats after = c.stats();
+      CHECK(after.file_bytes <= sz_before);
+      CHECK_EQ(after.reclaimable_bytes, (int64_t)0);
+      CHECK_EQ(after.file_count, 2);           // live files survive vacuum
+
+      // export the store to JSONL, then import into a brand-new store.
+      std::string dump = c.export_jsonl(v.id);
+      CHECK(dump.find("\"type\":\"store\"") != std::string::npos);
+      CHECK(dump.find("cats.txt") != std::string::npos);
+
+      std::string new_id = c.import_jsonl(dump);   // no target -> new store
+      CHECK(new_id != v.id);
+      CHECK(new_id.rfind("vs_", 0) == 0);
+      // the imported store is searchable and returns the right top hit.
+      // (LocalEmbedder hashes exact tokens, so the query shares words with the
+      // target doc to rank it first.)
+      SearchOptions so; so.query = "cats purr hunt mice"; so.max_results = 2;
+      auto h = c.search(new_id, so);
+      CHECK(!h.empty());
+      CHECK_EQ(h.front().filename, std::string("cats.txt"));
+      // merge-import into the same new store adds files with fresh ids.
+      StoreStats pre = c.stats();
+      std::string same = c.import_jsonl(dump, new_id);
+      CHECK_EQ(same, new_id);
+      CHECK(c.stats().file_count > pre.file_count);
+    }
+
+    // backup produces a self-contained file that reopens as a Client.
+    {
+      Client c(path);
+      const std::string bpath = "test_mgmt_backup.db";
+      std::remove(bpath.c_str());
+      c.backup(bpath);
+      Client restored(bpath);
+      // the first store's data is present and searchable in the backup.
+      SearchOptions so; so.query = "rockets to orbit"; so.max_results = 1;
+      auto h = restored.search(vsid, so);
+      CHECK(!h.empty());
+      CHECK_EQ(h.front().filename, std::string("rockets.txt"));
+      std::remove(bpath.c_str());
+    }
+    std::remove(path.c_str());
+  }
+
+  // --- export/import works for an in-memory client too ---
+  {
+    Client src(":memory:");
+    VectorStore v = src.create_store({});
+    AddFileOptions a; a.filename = "doc.txt"; a.content = "glaciers carve valleys over millennia";
+    src.add_file(v.id, a);
+    std::string dump = src.export_jsonl(v.id);
+
+    Client dst(":memory:");
+    std::string nid = dst.import_jsonl(dump);
+    SearchOptions so; so.query = "glaciers carve valleys"; so.max_results = 1;
+    auto h = dst.search(nid, so);
+    CHECK(!h.empty());
+    CHECK_EQ(h.front().filename, std::string("doc.txt"));
+  }
+
+  // --- total reset empties everything and truncates the file ---
+  {
+    const std::string path = "test_reset.db";
+    std::remove(path.c_str());
+    {
+      Client c(path);
+      VectorStore v = c.create_store({});
+      AddFileOptions a; a.filename = "x.txt"; a.content = "some content to embed and index";
+      c.add_file(v.id, a);
+      CHECK(c.stats().store_count == 1);
+      int64_t before = c.stats().file_bytes;
+
+      c.reset();
+      StoreStats st = c.stats();
+      CHECK_EQ(st.store_count, 0);
+      CHECK_EQ(st.file_count, 0);
+      CHECK_EQ(st.chunk_count, (int64_t)0);
+      CHECK(st.file_bytes < before);          // truncated to header
+      CHECK_EQ(st.reclaimable_bytes, (int64_t)0);
+      // the store is gone; the client still works for new data after reset.
+      VectorStore v2 = c.create_store({});
+      AddFileOptions b; b.filename = "y.txt"; b.content = "fresh content after a reset";
+      c.add_file(v2.id, b);
+      CHECK_EQ(c.stats().store_count, 1);
+    }
+    // reset persisted: reopening sees an empty-but-usable file (one store).
+    {
+      Client c2(path);
+      CHECK_EQ(c2.stats().store_count, 1);
+    }
+    std::remove(path.c_str());
+
+    // reset on an in-memory client clears RAM.
+    Client m(":memory:");
+    m.create_store({});
+    CHECK_EQ(m.stats().store_count, 1);
+    m.reset();
+    CHECK_EQ(m.stats().store_count, 0);
+  }
+
   std::fprintf(stderr, "\n%d checks, %d failures\n", g_checks, g_failures);
   if (g_failures == 0) std::fprintf(stderr, "ALL TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

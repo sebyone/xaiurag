@@ -12,7 +12,7 @@
 
 #include "xaiurag/binary_store.hpp"
 
-#include "xaiurag/xaiurag.hpp"  // for xaiurag::Error
+#include "xaiurag/store_error.hpp"  // StoreError (no core-header/curl dependency)
 
 #include <algorithm>
 #include <cstdio>
@@ -193,6 +193,28 @@ struct BinaryStore::Impl {
     out.write(payload.data(), payload.size());
   }
 
+  // Serialize a compacted snapshot (header + only live records) to a stream,
+  // in the on-disk binary format. Shared by compact() and save_to(). The byte
+  // count written equals the size of a freshly compacted file.
+  int64_t write_snapshot(std::ostream& o) const {
+    int64_t n_bytes = 16;  // header: magic(8) + version(4) + reserved(4)
+    o.write(kMagic, 8);
+    char v[8] = {0}; v[0] = (char)(kFormatVersion & 0xFF);
+    o.write(v, 8);
+    auto emit = [&](uint8_t tag, const std::string& payload) {
+      char hdr[5]; hdr[0] = (char)tag;
+      uint32_t n = (uint32_t)payload.size();
+      for (int i = 0; i < 4; ++i) hdr[1 + i] = (char)((n >> (8 * i)) & 0xFF);
+      o.write(hdr, 5); o.write(payload.data(), payload.size());
+      n_bytes += 5 + (int64_t)payload.size();
+    };
+    for (const auto& [_, s] : stores)  emit(kTagStore, enc_store(s));
+    for (const auto& [_, f] : files)   emit(kTagFile,  enc_file(f));
+    for (const auto& [_, b] : batches) emit(kTagBatch, enc_batch(b));
+    for (const auto& [_, c] : chunks)  emit(kTagChunk, enc_chunk(c));
+    return n_bytes;
+  }
+
   void open_and_load() {
     if (path.empty() || path == ":memory:") { backed = false; return; }
     backed = true;
@@ -217,7 +239,7 @@ struct BinaryStore::Impl {
           pos = body + len;
         }
       } else if (!all.empty()) {
-        throw Error("binary store: bad magic in " + path);
+        throw StoreError("binary store: bad magic in " + path);
       }
     }
 
@@ -228,7 +250,7 @@ struct BinaryStore::Impl {
       if (chk.good() && chk.tellg() >= 16) need_header = false;
     }
     out.open(path, std::ios::binary | std::ios::app);
-    if (!out.is_open()) throw Error("binary store: cannot open " + path);
+    if (!out.is_open()) throw StoreError("binary store: cannot open " + path);
     if (need_header) {
       out.write(kMagic, 8);
       char v[8] = {0};
@@ -293,6 +315,7 @@ BinaryStore::BinaryStore(const std::string& path)
 BinaryStore::~BinaryStore() { if (impl_->out.is_open()) impl_->out.flush(); }
 
 bool BinaryStore::file_backed() const { return impl_->backed; }
+const std::string& BinaryStore::path() const { return impl_->path; }
 std::string BinaryStore::format_version() const {
   return "xaiurag-binary-v" + std::to_string(kFormatVersion);
 }
@@ -392,27 +415,74 @@ void BinaryStore::compact() {
   std::string tmp = impl_->path + ".compact";
   {
     std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
-    if (!o.is_open()) throw Error("compact: cannot open " + tmp);
-    o.write(kMagic, 8);
-    char v[8] = {0}; v[0] = (char)(kFormatVersion & 0xFF);
-    o.write(v, 8);
-    auto emit = [&](uint8_t tag, const std::string& payload) {
-      char hdr[5]; hdr[0] = (char)tag;
-      uint32_t n = (uint32_t)payload.size();
-      for (int i = 0; i < 4; ++i) hdr[1 + i] = (char)((n >> (8 * i)) & 0xFF);
-      o.write(hdr, 5); o.write(payload.data(), payload.size());
-    };
-    for (const auto& [_, s] : impl_->stores) emit(kTagStore, enc_store(s));
-    for (const auto& [_, f] : impl_->files)  emit(kTagFile,  enc_file(f));
-    for (const auto& [_, b] : impl_->batches) emit(kTagBatch, enc_batch(b));
-    for (const auto& [_, c] : impl_->chunks) emit(kTagChunk, enc_chunk(c));
+    if (!o.is_open()) throw StoreError("compact: cannot open " + tmp);
+    impl_->write_snapshot(o);
     o.flush();
   }
   impl_->out.close();
   std::remove(impl_->path.c_str());
   if (std::rename(tmp.c_str(), impl_->path.c_str()) != 0)
-    throw Error("compact: rename failed for " + impl_->path);
+    throw StoreError("compact: rename failed for " + impl_->path);
   impl_->out.open(impl_->path, std::ios::binary | std::ios::app);
 }
+
+// --- total reset: drop everything, keep only the header -------------------
+void BinaryStore::reset() {
+  // Clear all in-memory state.
+  impl_->stores.clear();
+  impl_->files.clear();
+  impl_->chunks.clear();
+  impl_->batches.clear();
+  impl_->chunk_seq = 0;
+  if (!impl_->backed) return;  // in-memory: nothing on disk to truncate
+
+  // Truncate the file to a fresh header and keep the append stream usable.
+  impl_->out.close();
+  {
+    std::ofstream o(impl_->path, std::ios::binary | std::ios::trunc);
+    if (!o.is_open()) throw StoreError("reset: cannot open " + impl_->path);
+    o.write(kMagic, 8);
+    char v[8] = {0};
+    v[0] = (char)(kFormatVersion & 0xFF);
+    o.write(v, 8);  // version (4) + reserved (4)
+    o.flush();
+    if (!o.good()) throw StoreError("reset: write failed for " + impl_->path);
+  }
+  impl_->out.open(impl_->path, std::ios::binary | std::ios::app);
+  if (!impl_->out.is_open())
+    throw StoreError("reset: cannot reopen " + impl_->path);
+}
+
+// --- snapshot / backup to an arbitrary path -------------------------------
+void BinaryStore::save_to(const std::string& dest_path) const {
+  std::ofstream o(dest_path, std::ios::binary | std::ios::trunc);
+  if (!o.is_open()) throw StoreError("save_to: cannot open " + dest_path);
+  impl_->write_snapshot(o);
+  o.flush();
+  if (!o.good()) throw StoreError("save_to: write failed for " + dest_path);
+}
+
+// --- sizes and counts -----------------------------------------------------
+int64_t BinaryStore::file_bytes() const {
+  if (!impl_->backed) return 0;
+  std::ifstream in(impl_->path, std::ios::binary | std::ios::ate);
+  if (!in.good()) return 0;
+  return (int64_t)in.tellg();
+}
+
+int64_t BinaryStore::compacted_bytes() const {
+  // Count without writing: header + per-record (5-byte tag/len + payload).
+  int64_t n = 16;
+  for (const auto& [_, s] : impl_->stores)  n += 5 + (int64_t)enc_store(s).size();
+  for (const auto& [_, f] : impl_->files)   n += 5 + (int64_t)enc_file(f).size();
+  for (const auto& [_, b] : impl_->batches) n += 5 + (int64_t)enc_batch(b).size();
+  for (const auto& [_, c] : impl_->chunks)  n += 5 + (int64_t)enc_chunk(c).size();
+  return n;
+}
+
+int BinaryStore::store_count() const { return (int)impl_->stores.size(); }
+int BinaryStore::file_count()  const { return (int)impl_->files.size(); }
+int64_t BinaryStore::chunk_count() const { return (int64_t)impl_->chunks.size(); }
+int BinaryStore::batch_count() const { return (int)impl_->batches.size(); }
 
 }  // namespace xaiurag

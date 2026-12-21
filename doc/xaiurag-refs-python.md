@@ -28,6 +28,8 @@ import xaiurag
   - [Files](#files)
   - [File batches](#file-batches)
   - [Search](#search)
+  - [Knowledge-file management](#knowledge-file-management)
+- [Semantic memory & its management workflow](#semantic-memory--its-management-workflow)
 - [DTOs](#dtos)
 - [Enums & `ClientOptions`](#enums--clientoptions)
 - [Embedders](#embedders)
@@ -42,7 +44,7 @@ import xaiurag
 # from the repo root, inside your environment
 pip install .
 # or install a built wheel
-pip install dist/xaiurag-0.9.0-*.whl
+pip install dist/xaiurag-0.10.0-*.whl
 ```
 
 Requires a C++17 toolchain, CMake ≥ 3.16, `pybind11`, and libcurl dev headers at
@@ -51,7 +53,7 @@ database runtime dependency**.
 
 ```python
 import xaiurag
-print(xaiurag.__version__)                       # "0.9.0"
+print(xaiurag.__version__)                       # "0.10.0"
 c = xaiurag.Client(":memory:")
 print(c.backend_version())
 # xaiurag-binary-v1 (append-only binary store) / index: brute-force
@@ -206,6 +208,110 @@ fetches a wider candidate set, has the reranker re-order it, and returns the top
 and `score_threshold` still apply at the vector stage. With no reranker, results
 are in vector-similarity order.
 
+### Knowledge-file management
+
+Maintain the single append-only knowledge file this `Client` owns (no SQL). See
+[*Semantic memory & its management workflow*](#semantic-memory--its-management-workflow)
+for when to use each.
+
+```python
+stats() -> StoreStats                              # sizes, counts, reclaimable
+vacuum() -> None                                   # compact in place (clean)
+reset() -> None                                    # empty EVERYTHING (truncate to header)
+backup(dest_path: str) -> None                     # native snapshot, reopens as Client
+export_jsonl(store_id: str) -> str                 # portable JSONL export
+import_jsonl(jsonl: str, into_store_id: str = "") -> str  # merge, fresh IDs
+```
+
+```python
+st = client.stats()
+print(st)   # <StoreStats file_bytes=... stores=1 files=2 chunks=7 reclaimable=0>
+if st.file_backed and st.reclaimable_bytes * 2 > st.file_bytes:
+    client.vacuum()                     # reclaim when >50% of the file is waste
+
+client.backup("snapshot.db")            # restore point before a risky change
+
+dump = client.export_jsonl(vs.id)       # portable text export (embeddings incl.)
+new_id = other.import_jsonl(dump)       # -> new store, fresh IDs
+other.import_jsonl(dump, into_store_id=existing_id)   # or merge into a store
+
+client.reset()                          # wipe the whole knowledge file
+```
+
+- **`vacuum()`** rewrites the file with only live records; a no-op for a
+  `":memory:"` client.
+- **`reset()`** empties the whole knowledge file (all stores/files/chunks/
+  batches), drops every in-memory index, and truncates the file to its header.
+  **Irreversible**; the `Client` stays usable afterwards.
+- **`backup(dest_path)`** writes a compacted, self-contained copy that reopens as
+  a `Client` (works in-memory too); overwrites `dest_path`.
+- **`export_jsonl` / `import_jsonl`** round-trip a store as JSON Lines. Import
+  **always regenerates IDs**: with no `into_store_id` a new store is created
+  (its id returned); otherwise records merge into that store. The destination
+  embedding dimension must match the export's.
+
+**Notes on optimal use**
+
+- **Choose the right eraser:** `delete_store` drops one store, `vacuum` reclaims
+  dead space while keeping data, `reset` discards everything. Deletes *grow* the
+  append-only file until a `vacuum`.
+- **Batch ingests** with `create_file_batch` (or larger `add_file` inputs) so
+  embedding round-trips are amortized.
+- **Reuse one `Client`:** it keeps the in-memory indexes and a warm keep-alive
+  HTTP connection to a network embedder/reranker/chat; re-opening per operation
+  rebuilds the index from disk and re-does the TLS handshake.
+- **Local models are process-cached:** `xaiurag.local_flag` loads each model once
+  per process and shares it across `FlagEmbedder`/`FlagReranker` instances — reuse
+  them (or at least the process) and call `clear_model_cache()` to free memory.
+
+---
+
+## Semantic memory & its management workflow
+
+A xaiurag **knowledge file** *is* a semantic memory: the file behind a `Client`
+holds your stores, files, and every chunk's text **and embedding**. Searching
+recalls by meaning; adding a file forms a memory; the file persists across
+restarts (the index is rebuilt from stored embeddings on open).
+
+The store is **append-only**, so every change — `modify_store`, a re-added file,
+any `delete_*` — *grows* the file (new record or tombstone) rather than editing
+in place. That keeps writes crash-safe but lets dead weight accumulate. Manage
+it with four tools:
+
+| Tool | Does | Use as |
+|---|---|---|
+| `stats()` | sizes, live counts, `reclaimable_bytes` | health check — read first |
+| `vacuum()` | rewrite in place, drop dead records | **clean / compact** |
+| `reset()` | empty everything, truncate to header | **wipe / start over** |
+| `backup(dest)` | native snapshot, reopens as a `Client` | **restore point** |
+| `export_jsonl` / `import_jsonl` | portable JSONL, fresh IDs | **move / merge / archive** |
+
+**When:**
+
+- **`stats()` first** — cheap; drive decisions from `reclaimable_bytes` vs
+  `file_bytes`.
+- **`vacuum()`** after bulk deletes / many re-imports, or when reclaimable is
+  ≳ 20–50 % of the file. Safe, idempotent; no-op for `":memory:"`.
+- **`backup()`** before anything risky (big import, embedder change, upgrade) and
+  on a rotation. The snapshot is pre-compacted. Restore = open the backup as a
+  `Client`, or copy it over the live path while no `Client` holds it.
+- **`export_jsonl` / `import_jsonl`** to move a store across machines or
+  xaiurag versions, or to archive it readably. Larger/slower than `backup()`
+  (embeddings as text) but format-portable. Import regenerates IDs, so it is
+  always safe against a populated store — new store, or merge with
+  `into_store_id`.
+
+```python
+st = client.stats()
+client.backup(f"backups/knowledge-{today}.db")       # restore point first
+if st.file_backed and st.reclaimable_bytes * 2 > st.file_bytes:
+    client.vacuum()                                   # then reclaim
+```
+
+No SQL, no `VACUUM` statement, no external service — all on the binary store.
+See the [C++ reference](xaiurag-refs-cpp.md#semantic-memory--management-workflow)
+for the long-form overview.
+
 ---
 
 ## DTOs
@@ -218,6 +324,8 @@ VectorStoreFile: id, vector_store_id, filename, status, created_at,
                  chunk_count, last_error, metadata
 FileBatch:       id, vector_store_id, status, created_at, total, completed, failed
 SearchResult:    file_id, filename, chunk_index, content, score, metadata
+StoreStats:      file_backed, path, file_bytes, store_count, file_count,
+                 chunk_count, batch_count, reclaimable_bytes   # from Client.stats()
 ```
 
 ```python

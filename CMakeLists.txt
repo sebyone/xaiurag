@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(xaiurag VERSION 0.9.0 LANGUAGES C CXX)
+project(xaiurag VERSION 0.10.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,12 +16,23 @@ option(XAIURAG_BUILD_PYTHON "Build the Python extension module" OFF)
 # --- libcurl (for network-backed providers) -------------------------------
 find_package(CURL REQUIRED)
 
+# --- xaiurag_store: binary-store primitives (no curl, no core dependency) ---
+# The append-only binary knowledge-file primitives (src/binary_store.cpp) live
+# in their own static library so standalone tools can read/maintain the file
+# without pulling in the core API or libcurl. Its only header dependency is
+# binary_store.hpp + store_error.hpp. There is no SQL and no database here.
+add_library(xaiurag_store STATIC
+  src/binary_store.cpp)
+target_include_directories(xaiurag_store PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+set_target_properties(xaiurag_store PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # --- xaiurag core library -------------------------------------------------
-# Persistence is xaiurag's own append-only binary store (src/binary_store.cpp).
-# There is no SQL and no database dependency.
+# The synchronous API over the store primitives plus the vector indexes and the
+# network-backed providers. Links xaiurag_store (PUBLIC) and libcurl.
 add_library(xaiurag STATIC
   src/xaiurag.cpp
-  src/binary_store.cpp
   src/vector_index.cpp
   src/providers.cpp
   src/config.cpp)
@@ -29,7 +40,7 @@ target_include_directories(xaiurag PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(xaiurag PUBLIC CURL::libcurl)
+target_link_libraries(xaiurag PUBLIC xaiurag_store CURL::libcurl)
 set_target_properties(xaiurag PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # --- Tests ----------------------------------------------------------------
@@ -50,6 +61,12 @@ if(XAIURAG_BUILD_EXAMPLES)
 
   add_executable(benchmark examples/benchmark.cpp)
   target_link_libraries(benchmark PRIVATE xaiurag)
+
+  # CLI over the binary-store primitives only — links xaiurag_store, NOT the
+  # core or curl. If this fails to link, the library split has leaked a core
+  # or curl dependency into the store primitives.
+  add_executable(xaiurag_store_tool examples/store_tool.cpp)
+  target_link_libraries(xaiurag_store_tool PRIVATE xaiurag_store)
 endif()
 
 # --- Python module (optional) ---------------------------------------------
@@ -63,7 +80,7 @@ endif()
 # wheel contains only the Python package (module + __init__ + ini), not the
 # static lib, headers, or ini copy under bin/.
 if(NOT SKBUILD)
-  install(TARGETS xaiurag
+  install(TARGETS xaiurag xaiurag_store
           ARCHIVE DESTINATION lib)
   install(DIRECTORY include/ DESTINATION include)
   install(FILES src/xaiurag.ini DESTINATION bin OPTIONAL)

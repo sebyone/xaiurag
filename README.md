@@ -276,8 +276,17 @@ file** as length-prefixed records (stores, files, chunks with their raw
 `float32` vectors, batches; deletes are tombstones). On open, the file is
 scanned once and the in-RAM indexes (and the chosen `VectorIndex`) are rebuilt
 from it, so state survives process restarts. A torn tail from a crash mid-append
-is detected and truncated; `compact()` rewrites the file without tombstones.
-There is **no SQL layer, no SQLite, and no `sqlite-vec`** anywhere in the build.
+is detected and truncated; `Client.vacuum()` (a.k.a. the store's `compact()`)
+rewrites the file without tombstones. The knowledge file can be inspected with
+`Client.stats()`, snapshotted with `Client.backup()`, wiped with
+`Client.reset()`, and moved or merged with `Client.export_jsonl()` /
+`import_jsonl()` — see the management workflow in the
+[C++](doc/xaiurag-refs-cpp.md#semantic-memory--management-workflow) and
+[Python](doc/xaiurag-refs-python.md#semantic-memory--its-management-workflow)
+references. The binary-store primitives are a standalone, curl-free static lib
+(`xaiurag_store`) with a `xaiurag_store_tool` CLI for file maintenance. There is
+**no SQL layer, no SQLite, and no `sqlite-vec`** anywhere in
+the build.
 
 ---
 
@@ -289,6 +298,7 @@ There is **no SQL layer, no SQLite, and no `sqlite-vec`** anywhere in the build.
 | Add / Retrieve / List / Delete file | `add_file` / `retrieve_file` / `list_files` / `delete_file` | same |
 | File batches | `create_file_batch` / `retrieve_file_batch` / `list_batch_files` | same |
 | Search | `search` | `search` |
+| *(xaiurag extra)* Knowledge-file management | `stats` / `vacuum` / `reset` / `backup` / `export_jsonl` / `import_jsonl` | same |
 
 Files are **chunked, embedded, and indexed synchronously** on `add_file` — when
 the call returns, the file is `completed` (or `failed` with `last_error`).
@@ -705,7 +715,7 @@ executables, and the Python module**, then runs the C++ and Python test suites.
 
 ```bash
 cmake -S . -B build -DXAIURAG_BUILD_PYTHON=ON
-cmake --build build -j$(nproc)          # builds libxaiurag + demo/demochat/benchmark (+ _xaiurag)
+cmake --build build -j$(nproc)          # builds libxaiurag_store + libxaiurag + demo/demochat/benchmark/xaiurag_store_tool (+ _xaiurag)
 
 cd build && ctest --output-on-failure   # C++ tests
 ./demo                                   # offline C++ example — runs immediately

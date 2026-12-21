@@ -135,8 +135,97 @@ def test_local_embedder_deterministic():
     assert a[0] == b[0]
 
 
+def test_stats_vacuum_backup(tmp_path_like="test_mgmt_py.db"):
+    import os
+    if os.path.exists(tmp_path_like):
+        os.remove(tmp_path_like)
+    c = xaiurag.Client(tmp_path_like)
+    vs = c.create_store(name="docs")
+    c.add_file(vs.id, filename="cats.txt",
+               content="cats purr softly and hunt mice in the night")
+    c.add_file(vs.id, filename="rockets.txt",
+               content="rockets reach orbit with powerful thrust")
+
+    st = c.stats()
+    assert st.file_backed
+    assert st.store_count == 1
+    assert st.file_count == 2
+    assert st.chunk_count >= 2
+    assert st.file_bytes > 0
+
+    # create then delete a file so vacuum has something to reclaim
+    jf = c.add_file(vs.id, filename="junk.txt", content="temporary filler to remove")
+    c.delete_file(vs.id, jf.id)
+    assert c.stats().reclaimable_bytes > 0
+    c.vacuum()
+    after = c.stats()
+    assert after.reclaimable_bytes == 0
+    assert after.file_count == 2
+
+    # backup reopens as a working client
+    bpath = "test_mgmt_py_backup.db"
+    if os.path.exists(bpath):
+        os.remove(bpath)
+    c.backup(bpath)
+    restored = xaiurag.Client(bpath)
+    hits = restored.search(vs.id, "rockets to orbit", max_results=1)
+    assert hits and hits[0].filename == "rockets.txt"
+
+    del c, restored
+    for p in (tmp_path_like, bpath):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def test_export_import_jsonl():
+    src = xaiurag.Client(":memory:")
+    vs = src.create_store(name="src")
+    src.add_file(vs.id, filename="cats.txt",
+                 content="cats purr softly and hunt mice")
+    src.add_file(vs.id, filename="glacier.txt",
+                 content="glaciers carve valleys over millennia")
+    dump = src.export_jsonl(vs.id)
+    assert '"type":"store"' in dump
+    assert "cats.txt" in dump
+
+    # import into a fresh in-memory client -> new store id, searchable
+    dst = xaiurag.Client(":memory:")
+    new_id = dst.import_jsonl(dump)
+    assert new_id.startswith("vs_") and new_id != vs.id
+    # LocalEmbedder hashes exact tokens, so the query shares words with the doc.
+    hits = dst.search(new_id, "cats purr hunt mice", max_results=2)
+    assert hits and hits[0].filename == "cats.txt"
+
+    # merge into the same store with fresh ids: file count grows
+    before = dst.stats().file_count
+    same = dst.import_jsonl(dump, into_store_id=new_id)
+    assert same == new_id
+    assert dst.stats().file_count > before
+
+
+def test_reset():
+    c = xaiurag.Client(":memory:")
+    vs = c.create_store(name="docs")
+    c.add_file(vs.id, filename="x.txt", content="content to embed and index")
+    assert c.stats().store_count == 1
+
+    c.reset()
+    st = c.stats()
+    assert st.store_count == 0
+    assert st.file_count == 0
+    assert st.chunk_count == 0
+
+    # client still usable after reset
+    vs2 = c.create_store(name="fresh")
+    c.add_file(vs2.id, filename="y.txt", content="fresh content after reset")
+    assert c.stats().store_count == 1
+
+
 if __name__ == "__main__":
     test_full_flow()
     test_custom_embedder()
     test_local_embedder_deterministic()
+    test_stats_vacuum_backup()
+    test_export_import_jsonl()
+    test_reset()
     print("ALL PYTHON TESTS PASSED")

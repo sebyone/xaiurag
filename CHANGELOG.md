@@ -9,6 +9,59 @@ The current version is also kept in [`VERSION`](VERSION), `CMakeLists.txt`,
 
 ## [Unreleased]
 
+### Added
+- **Total reset.** `Client::reset()` (C++ and Python) empties the whole knowledge
+  file — all stores, files, chunks and batches — drops every in-memory index, and
+  truncates the file to its 16-byte header; the `Client` stays usable afterwards.
+  Backed by a new `BinaryStore::reset()`.
+- **`xaiurag_store` static library.** The append-only binary-store primitives are
+  split into their own static library (`src/binary_store.cpp` +
+  `include/xaiurag/binary_store.hpp` + new `include/xaiurag/store_error.hpp`) that
+  links **no libcurl** and no other xaiurag header. The core `xaiurag` library now
+  links `xaiurag_store` (PUBLIC). `StoreError` is the store's own exception base;
+  the core `Error` derives from it, so existing `catch`/Python `XaiuragError`
+  behaviour is unchanged.
+- **`xaiurag_store_tool` CLI** (`examples/store_tool.cpp`, built with the
+  examples): `stats` / `vacuum` / `reset` / `backup` on a `.db` file, linking only
+  `xaiurag_store` — maintenance without the core or libcurl.
+
+### Changed
+- **HTTP connection reuse.** The libcurl providers now keep a thread-local CURL
+  easy handle warm across calls (reset per request, connections/DNS/TLS caches
+  kept) instead of init/cleanup per request, so consecutive same-host
+  embed/rerank/chat calls reuse the keep-alive TCP+TLS connection.
+- **In-process model cache (Python).** `xaiurag.local_flag` now caches each loaded
+  model process-wide (keyed by model name + load params), so constructing another
+  `FlagEmbedder`/`FlagReranker` for the same model reuses the loaded weights
+  instead of reloading; added `clear_model_cache()` to release them.
+- Docs: `reset()` added to the management API in both references; new
+  "notes on optimal use" (reset vs vacuum vs delete_store, batching, reusing one
+  Client); internals document the library split and connection reuse.
+
+## [0.10.0] — 2026-12-21
+
+### Added
+- **Knowledge-file management on `Client`.** Tools to maintain the append-only
+  knowledge file, all on the binary store (no SQL):
+  - `Client::stats()` → `StoreStats` (file size, live store/file/chunk/batch
+    counts, and `reclaimable_bytes` — what a vacuum would drop) to decide *when*
+    to clean or back up.
+  - `Client::vacuum()` — compact the file in place, dropping tombstoned and
+    overwritten records (exposes the binary store's `compact()`); no-op for a
+    `":memory:"` client.
+  - `Client::backup(dest_path)` — write a compacted, self-contained native
+    snapshot that reopens as a `Client` (works for in-memory clients too).
+  - `Client::export_jsonl(store_id)` / `Client::import_jsonl(jsonl, into_store_id="")`
+    — portable JSON Lines round-trip of a store (metadata, files, chunks and
+    embeddings). Import **regenerates IDs**: with no target it creates a new
+    store; otherwise it merges into an existing one. Dimension must match.
+  All mirrored in the Python binding (`stats`, `vacuum`, `backup`,
+  `export_jsonl`, `import_jsonl`) with a new `StoreStats` type. The JSONL codec
+  is self-contained (no JSON dependency vendored).
+- `doc/xaiurag-refs-{cpp,python}.md` — new "Knowledge-file management" API
+  sections plus a "Semantic memory & its management workflow" overview
+  (when to clean / back up / export).
+
 ## [0.9.0] — 2026-12-20
 
 ### Added

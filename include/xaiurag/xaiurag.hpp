@@ -26,6 +26,8 @@
 #ifndef XAIURAG_XAIURAG_HPP
 #define XAIURAG_XAIURAG_HPP
 
+#include "xaiurag/store_error.hpp"  // StoreError: the base of Error below
+
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -45,9 +47,12 @@ class RerankClient;
 // Errors
 // ---------------------------------------------------------------------------
 
-class Error : public std::runtime_error {
+// Core API error. Derives from StoreError (the binary store's own error type),
+// so catching Error also catches store-level failures and the Python binding
+// maps the whole hierarchy to XaiuragError.
+class Error : public StoreError {
  public:
-  explicit Error(const std::string& what) : std::runtime_error(what) {}
+  explicit Error(const std::string& what) : StoreError(what) {}
 };
 
 // Thrown when a requested object id does not exist.
@@ -137,6 +142,24 @@ struct FileBatch {
   int total = 0;
   int completed = 0;
   int failed = 0;
+};
+
+// Storage statistics for the knowledge file behind a Client. Use these to
+// decide WHEN maintenance is worth it: vacuum() when reclaimable_bytes is a
+// large fraction of file_bytes (deletes/overwrites have accumulated), back up
+// or export before risky changes. All counts are of live (non-tombstoned)
+// records currently in memory.
+struct StoreStats {
+  bool file_backed = false;   // false for a ":memory:" client (no file on disk)
+  std::string path;           // the knowledge file path ("" when in-memory)
+  int64_t file_bytes = 0;     // current on-disk size of the knowledge file
+  int store_count = 0;        // live vector stores
+  int file_count = 0;         // live files across all stores
+  int64_t chunk_count = 0;    // live embedded chunks across all stores
+  int batch_count = 0;        // live file batches
+  // Bytes a vacuum() would drop: the append-only file minus the size a freshly
+  // compacted file would occupy. 0 when in-memory or already compact.
+  int64_t reclaimable_bytes = 0;
 };
 
 // A single search hit.
@@ -280,6 +303,45 @@ class Client {
 
   // Returns the backend / index version string for diagnostics.
   std::string backend_version();
+
+  // --- Knowledge-file management ------------------------------------------
+  // Tools for maintaining the single append-only knowledge file this Client
+  // owns. None of them reach for SQL; they operate on the binary store.
+
+  // Report storage statistics (sizes, live record counts, reclaimable space).
+  // Cheap: reads in-memory indexes plus one stat() of the file.
+  StoreStats stats() const;
+
+  // Compact the knowledge file in place: rewrite it dropping tombstoned and
+  // overwritten records, so it occupies only what live data needs. Safe to
+  // call any time; a no-op for a ":memory:" client. This is the "vacuum".
+  void vacuum();
+
+  // Empty EVERYTHING: delete all stores, files, chunks and batches, drop every
+  // in-memory index, and truncate the knowledge file to its header. This is a
+  // total reset — irreversible. Back up or export first if the data matters.
+  // Use this to start from a clean file; use vacuum() to reclaim space while
+  // keeping data, or delete_store() to drop a single store.
+  void reset();
+
+  // Write a compacted, native-format snapshot of the whole knowledge file to
+  // dest_path (a self-contained backup that reopens as a Client). Works for a
+  // ":memory:" client too (serializes RAM state). Overwrites dest_path.
+  void backup(const std::string& dest_path);
+
+  // Export one store — its metadata, files, chunks and embeddings — as JSON
+  // Lines (one record per line: a header line, then file and chunk lines).
+  // Portable and human-readable, suitable for moving knowledge between
+  // machines or xaiurag versions. Throws NotFound if store_id is unknown.
+  std::string export_jsonl(const std::string& store_id);
+
+  // Import a JSONL export produced by export_jsonl(). Records are added with
+  // freshly generated IDs (no collisions): when into_store_id is empty a new
+  // store is created from the export's header and its id returned; otherwise
+  // the files/chunks are merged into that existing store and its id returned.
+  // The destination store's embedding dimension must match the export's.
+  std::string import_jsonl(const std::string& jsonl,
+                           const std::string& into_store_id = "");
 
  private:
   struct Impl;

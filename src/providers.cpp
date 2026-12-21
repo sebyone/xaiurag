@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 
@@ -30,6 +31,22 @@ namespace {
 std::once_flag g_curl_once;
 void ensure_curl_global() {
   std::call_once(g_curl_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+}
+
+// One reusable CURL easy handle per thread. A Client is single-threaded and a
+// CURL handle is not thread-safe, so a thread_local handle gives each thread its
+// own with no sharing. Keeping the handle alive across requests lets libcurl
+// reuse the keep-alive TCP+TLS connection (its internal connection cache) for
+// same-host embed/rerank/chat calls — no new handshake per request. The handle
+// is reset (options only; connections kept) before each call.
+CURL* tls_curl_handle() {
+  thread_local std::unique_ptr<CURL, void (*)(CURL*)> h(
+      nullptr, [](CURL* c) { if (c) curl_easy_cleanup(c); });
+  if (!h) {
+    ensure_curl_global();
+    h.reset(curl_easy_init());
+  }
+  return h.get();
 }
 
 size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -51,9 +68,11 @@ std::string url_join(const std::string& base, const std::string& path) {
 // POST a JSON body and return the response body. Throws Error on failure.
 std::string http_post_json(const std::string& url, const std::string& body,
                            const std::string& api_key, int timeout_s) {
-  ensure_curl_global();
-  CURL* curl = curl_easy_init();
+  CURL* curl = tls_curl_handle();
   if (!curl) throw Error("curl_easy_init failed");
+  // Reset options to defaults (keeps the handle's live connections, DNS and
+  // TLS session caches), then set everything fresh for this request.
+  curl_easy_reset(curl);
 
   std::string resp;
   struct curl_slist* headers = nullptr;
@@ -81,7 +100,8 @@ std::string http_post_json(const std::string& url, const std::string& body,
   long http_code = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
   curl_slist_free_all(headers);
-  curl_easy_cleanup(curl);
+  // Keep the handle (and its warm keep-alive connection) for the next call;
+  // it is reset at the top of each request and cleaned up at thread exit.
 
   if (rc != CURLE_OK)
     throw Error(std::string("HTTP request failed: ") + curl_easy_strerror(rc) +

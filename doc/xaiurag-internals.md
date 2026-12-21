@@ -72,7 +72,8 @@ xaiurag fuses two proven ideas, each reimplemented from scratch so there is
 | File | Role |
 |---|---|
 | [`include/xaiurag/xaiurag.hpp`](../include/xaiurag/xaiurag.hpp) | Public C++ API: `Client`, DTOs, option structs, enums |
-| [`include/xaiurag/binary_store.hpp`](../include/xaiurag/binary_store.hpp) | Persistence interface (`BinaryStore`) |
+| [`include/xaiurag/binary_store.hpp`](../include/xaiurag/binary_store.hpp) | Persistence interface (`BinaryStore`) — the `xaiurag_store` lib |
+| [`include/xaiurag/store_error.hpp`](../include/xaiurag/store_error.hpp) | `StoreError`, the store lib's own exception base |
 | [`include/xaiurag/vector_index.hpp`](../include/xaiurag/vector_index.hpp) | Index interface + `BruteForceIndex`, `HnswIndex` |
 | [`include/xaiurag/providers.hpp`](../include/xaiurag/providers.hpp) | `OpenAIEmbedder`, `ChatClient`, `RerankClient` |
 | [`include/xaiurag/config.hpp`](../include/xaiurag/config.hpp) | INI/env config loader + factories |
@@ -81,7 +82,28 @@ xaiurag fuses two proven ideas, each reimplemented from scratch so there is
 | [`src/vector_index.cpp`](../src/vector_index.cpp) | Distance kernels (AVX2), brute force, HNSW |
 | [`src/providers.cpp`](../src/providers.cpp) | libcurl HTTP providers |
 | [`src/config.cpp`](../src/config.cpp) | INI parser + env overrides |
+| [`examples/store_tool.cpp`](../examples/store_tool.cpp) | `xaiurag_store_tool` CLI — links `xaiurag_store` only (no curl) |
 | [`python/bindings.cpp`](../python/bindings.cpp) | pybind11 wrapper (`import xaiurag`) |
+
+### Library split
+
+The C++ build produces **two** static libraries:
+
+- **`xaiurag_store`** — just the binary-store primitives (`binary_store.cpp` +
+  `binary_store.hpp` + `store_error.hpp`). It links **no libcurl** and depends on
+  no other xaiurag header, so a standalone tool can read or maintain a knowledge
+  file without pulling in embeddings, HTTP or the index. `StoreError` is its own
+  exception base; the core `Error` (xaiurag.hpp) derives from it, so catching
+  `Error` still catches store failures and the Python binding maps the whole
+  hierarchy to `XaiuragError`.
+- **`xaiurag`** — the core API (`xaiurag.cpp`, `vector_index.cpp`,
+  `providers.cpp`, `config.cpp`). It links `xaiurag_store` (PUBLIC) and
+  `CURL::libcurl`.
+
+Both the `_xaiurag` Python module and the examples link `xaiurag` and get the
+store symbols transitively. The `xaiurag_store_tool` CLI links **only**
+`xaiurag_store` — if that ever fails to link against curl/core symbols, the
+split has leaked.
 
 ---
 
@@ -138,12 +160,31 @@ indexes (`unordered_map` per record type). Replay semantics:
 Because the index is rebuilt from the file, **state survives process restarts**
 with no separate index file to keep in sync.
 
-### 3.4 Compaction
+### 3.4 Compaction, snapshots & stats
 
 Tombstones and superseded records accumulate under heavy churn, lengthening the
 file and the open-time scan. `compact()` rewrites the file containing only the
 live records — no tombstones, one record per live object — and atomically swaps
 it in. Call it after large deletions.
+
+`compact()`, `save_to(path)` and `compacted_bytes()` share one serializer
+(`write_snapshot`): it emits the header then every live store/file/batch/chunk
+record and returns the byte count. So `save_to(path)` writes a compacted copy to
+any path without touching the live file (used by `Client::backup`), and
+`compacted_bytes()` is `write_snapshot`'s length computed *without* writing —
+`file_bytes() - compacted_bytes()` is exactly what a `compact()` would reclaim,
+surfaced as `StoreStats::reclaimable_bytes`.
+
+`reset()` is the opposite of building up: it clears the in-memory maps, resets
+the chunk-id sequence, and (file-backed) truncates the file to its 16-byte
+header, reopening the append stream so the store stays usable. It is the total
+erase behind `Client::reset()`.
+
+These primitives back the `Client` management API — `stats()`, `vacuum()`
+(= `compact()`), `reset()`, `backup()` (= `save_to()`), and the JSONL
+`export_jsonl` / `import_jsonl` round-trip (which walk live records and re-insert
+with fresh ids). `Client::reset()` also drops every cached in-memory vector
+index. The JSONL codec lives in `src/xaiurag.cpp` and depends on no JSON library.
 
 ### 3.5 In-memory mode
 
@@ -277,6 +318,25 @@ itself):
 
 All three are libcurl-based, synchronous, and throw `xaiurag::Error` on
 transport/HTTP failure.
+
+#### Connection reuse
+
+All HTTP goes through one `http_post_json`, which uses a **thread-local CURL
+easy handle** kept alive across calls rather than a fresh
+`curl_easy_init`/`cleanup` per request. Each call does `curl_easy_reset` (which
+clears options but **keeps** the handle's live connections and DNS/TLS session
+caches) and re-sets its options, so consecutive same-host embed/rerank/chat
+requests **reuse the keep-alive TCP+TLS connection** — no new handshake per
+call. A handle is thread-local because a CURL handle is not thread-safe and a
+`Client` is single-threaded; it is cleaned up at thread exit. This is why
+**reusing one long-lived `Client`** (rather than reopening per request) matters
+for throughput: the first provider call pays the handshake, the rest ride the
+warm connection.
+
+The Python in-process path (`python/xaiurag/local_flag.py`) is the analogue for
+local models: it caches each loaded model **process-wide** (keyed by model name
++ load params) so repeated `FlagEmbedder`/`FlagReranker` construction never
+reloads the weights; `clear_model_cache()` releases them.
 
 ### Default topology (verified live)
 

@@ -39,14 +39,64 @@ Usage
     # order -> list of (doc_index, score), best first
 
 Both classes load the model lazily on first use, so constructing them is cheap
-and the heavy import happens only when you actually embed / rerank.
+and the heavy import happens only when you actually embed / rerank. Loaded
+models are also cached **process-wide** (keyed by model name + load parameters),
+so constructing a second `FlagEmbedder`/`FlagReranker` for the same model reuses
+the already-loaded weights instead of reloading them — call `clear_model_cache()`
+to release them (e.g. to free GPU memory).
 """
 
 from __future__ import annotations
 
-from typing import List, Tuple
+import threading
+from typing import Dict, List, Tuple
 
 import xaiurag
+
+
+# ---------------------------------------------------------------------------
+# Process-wide model cache.
+#
+# Loading a BGE-M3 / reranker model is slow and memory-heavy (hundreds of MB to
+# several GB), so we load each distinct model AT MOST ONCE per process and share
+# it across every FlagEmbedder / FlagReranker that asks for the same model with
+# the same load parameters. Without this, constructing a new embedder per
+# request / per store / after a logic "restart" would reload the weights each
+# time. The cache key includes the parameters that change the loaded object
+# (model name, precision, device, backend) but NOT the per-call batch_size /
+# max_length, which are passed at encode time and don't affect the weights.
+#
+# The cache is keyed by a tuple and guarded by a lock so concurrent first-use
+# from multiple threads loads the model only once.
+# ---------------------------------------------------------------------------
+_MODEL_CACHE: Dict[tuple, object] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def _cached_model(key: tuple, loader):
+    """Return the model for ``key``, loading it with ``loader()`` only once."""
+    m = _MODEL_CACHE.get(key)
+    if m is not None:
+        return m
+    with _MODEL_CACHE_LOCK:
+        m = _MODEL_CACHE.get(key)  # re-check under the lock
+        if m is None:
+            m = loader()
+            _MODEL_CACHE[key] = m
+    return m
+
+
+def clear_model_cache() -> int:
+    """Drop all cached in-process models and return how many were released.
+
+    Frees the weights so the next construction reloads them. Useful to reclaim
+    GPU/CPU memory, or to force a reload after changing a model on disk. Models
+    still referenced by a live embedder/reranker stay alive until those are gone.
+    """
+    with _MODEL_CACHE_LOCK:
+        n = len(_MODEL_CACHE)
+        _MODEL_CACHE.clear()
+    return n
 
 
 def _require_flag():
@@ -117,12 +167,18 @@ class FlagEmbedder(xaiurag.Embedder):
     def _ensure(self):
         if self._model is None:
             _require_flag()
-            from FlagEmbedding import BGEM3FlagModel
 
-            kwargs = {"use_fp16": self._use_fp16}
-            if self._device is not None:
-                kwargs["device"] = self._device
-            self._model = BGEM3FlagModel(self._model_name, **kwargs)
+            def _load():
+                from FlagEmbedding import BGEM3FlagModel
+
+                kwargs = {"use_fp16": self._use_fp16}
+                if self._device is not None:
+                    kwargs["device"] = self._device
+                return BGEM3FlagModel(self._model_name, **kwargs)
+
+            # Share one loaded model across embedders with the same load params.
+            key = ("bgem3", self._model_name, self._use_fp16, self._device)
+            self._model = _cached_model(key, _load)
         return self._model
 
     # --- xaiurag.Embedder interface ---
@@ -184,22 +240,31 @@ class FlagReranker:
         if self._model is not None:
             return self._model
         if self._backend == "crossencoder":
-            try:
-                from sentence_transformers import CrossEncoder
-            except ImportError as e:  # pragma: no cover
-                raise xaiurag.XaiuragError(
-                    "backend='crossencoder' needs sentence-transformers: "
-                    "`pip install sentence-transformers`."
-                ) from e
-            self._model = CrossEncoder(self._model_name, max_length=self._max_length)
+            def _load():
+                try:
+                    from sentence_transformers import CrossEncoder
+                except ImportError as e:  # pragma: no cover
+                    raise xaiurag.XaiuragError(
+                        "backend='crossencoder' needs sentence-transformers: "
+                        "`pip install sentence-transformers`."
+                    ) from e
+                return CrossEncoder(self._model_name, max_length=self._max_length)
+
+            key = ("crossencoder", self._model_name, self._max_length)
+            self._model = _cached_model(key, _load)
         else:
             _require_flag()
-            from FlagEmbedding import FlagReranker as _FR
 
-            kwargs = {"use_fp16": self._use_fp16}
-            if self._device is not None:
-                kwargs["devices"] = self._device
-            self._model = _FR(self._model_name, **kwargs)
+            def _load():
+                from FlagEmbedding import FlagReranker as _FR
+
+                kwargs = {"use_fp16": self._use_fp16}
+                if self._device is not None:
+                    kwargs["devices"] = self._device
+                return _FR(self._model_name, **kwargs)
+
+            key = ("flagreranker", self._model_name, self._use_fp16, self._device)
+            self._model = _cached_model(key, _load)
         return self._model
 
     def model(self) -> str:
@@ -233,4 +298,4 @@ class FlagReranker:
         return [(i, sc[i]) for i in order]
 
 
-__all__ = ["FlagEmbedder", "FlagReranker"]
+__all__ = ["FlagEmbedder", "FlagReranker", "clear_model_cache"]

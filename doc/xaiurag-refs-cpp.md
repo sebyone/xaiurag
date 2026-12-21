@@ -30,6 +30,8 @@ using namespace xaiurag;
   - [Files](#files)
   - [File batches](#file-batches)
   - [Search](#search)
+  - [Knowledge-file management](#knowledge-file-management)
+- [Semantic memory & management workflow](#semantic-memory--management-workflow)
 - [Configuration (`Config`)](#configuration-config)
 - [Network providers](#network-providers)
 - [Build & link](#build--link)
@@ -170,6 +172,17 @@ struct SearchResult {
   std::string content;         // the matched chunk text
   float       score = 0.0f;    // similarity; higher is closer
   Metadata    metadata;        // file metadata
+};
+
+struct StoreStats {            // returned by Client::stats()
+  bool        file_backed = false;  // false for a ":memory:" client
+  std::string path;                 // knowledge-file path ("" when in-memory)
+  int64_t     file_bytes = 0;       // current on-disk size
+  int         store_count = 0;      // live vector stores
+  int         file_count = 0;       // live files
+  int64_t     chunk_count = 0;      // live embedded chunks
+  int         batch_count = 0;      // live file batches
+  int64_t     reclaimable_bytes = 0;// bytes a vacuum() would drop
 };
 ```
 
@@ -359,6 +372,160 @@ With a reranker attached (see [Reranking](#reranking-optional)), `search()`
 fetches a wider candidate set, has the reranker re-order it, and returns the top
 `max_results` in that order — `score` is then the rerank score. `metadata_filter`
 and `score_threshold` apply at the vector stage either way.
+
+### Knowledge-file management
+
+Tools for maintaining the single append-only knowledge file a `Client` owns —
+all on the binary store, no SQL. See the companion overview
+[*Semantic memory & its management workflow*](#semantic-memory--management-workflow)
+below for when to use each.
+
+```cpp
+StoreStats stats() const;                      // sizes, counts, reclaimable
+void        vacuum();                          // compact in place (drop tombstones)
+void        reset();                           // empty EVERYTHING (truncate to header)
+void        backup(const std::string& dest);   // native snapshot that reopens as a Client
+std::string export_jsonl(const std::string& store_id);        // portable export
+std::string import_jsonl(const std::string& jsonl,
+                         const std::string& into_store_id = "");  // merge, fresh IDs
+```
+
+`StoreStats` fields: `file_backed`, `path`, `file_bytes`, `store_count`,
+`file_count`, `chunk_count`, `batch_count`, `reclaimable_bytes` (bytes a
+`vacuum()` would drop).
+
+```cpp
+auto st = client.stats();
+if (st.reclaimable_bytes > st.file_bytes / 2) client.vacuum();   // >50% waste
+
+client.backup("snapshot.db");                   // before a risky change
+
+std::string dump = client.export_jsonl(vs.id);  // move knowledge elsewhere
+std::string new_id = other.import_jsonl(dump);   // new store, fresh IDs
+other.import_jsonl(dump, existing_id);           // or merge into an existing store
+
+client.reset();                                  // wipe the whole knowledge file
+```
+
+- **`vacuum()`** rewrites the file with only live records (exposes the binary
+  store's `compact()`); a no-op for a `":memory:"` client.
+- **`reset()`** empties the entire knowledge file — all stores, files, chunks and
+  batches — drops every in-memory index, and truncates the file to its 16-byte
+  header. **Irreversible**; the `Client` stays usable for new data afterwards.
+- **`backup(dest)`** writes a compacted, self-contained copy in the native
+  format; it reopens directly as a `Client`. Works for in-memory clients too.
+- **`export_jsonl` / `import_jsonl`** round-trip a store as JSON Lines (store
+  header, then file + chunk lines, embeddings included). Import **always
+  regenerates IDs** so it never collides: with no `into_store_id` it creates a
+  new store (returning its id); otherwise it merges into that store. The
+  destination embedding `dimension` must match the export's.
+
+---
+
+## Semantic memory & management workflow
+
+A xaiurag **knowledge file** *is* a semantic memory: the single append-only
+binary file behind a `Client` holds your vector stores, their files, and every
+chunk's text **and embedding**. Searching it is recalling by meaning; adding a
+file is forming a memory; the file on disk is the long-term store that survives
+process restarts (an index is rebuilt from the persisted embeddings on open).
+
+Because the store is **append-only**, every change *grows* the file: a
+`modify_store`, a re-added file, or a `delete_*` appends a new record or a
+tombstone rather than editing in place. That is what makes writes crash-safe (a
+torn tail is detected and ignored on the next open), but it means the file
+accumulates dead weight over time. The three management tools below keep that
+in check.
+
+### What each tool is for
+
+| Tool | What it does | Think of it as |
+|---|---|---|
+| `stats()` | sizes, live counts, `reclaimable_bytes` | a health check — read before deciding |
+| `vacuum()` | rewrite in place, drop tombstones/overwrites | **clean / compact** the memory |
+| `backup(dest)` | native compacted snapshot that reopens as a `Client` | a **restore point** |
+| `export_jsonl` / `import_jsonl` | portable JSONL round-trip, fresh IDs | **move / merge / archive** knowledge |
+
+### When to use which
+
+- **Check first — `stats()`.** It is cheap (in-memory counts + one file stat).
+  Drive every decision from it, especially `reclaimable_bytes` vs `file_bytes`.
+
+- **Clean — `vacuum()`** when the file has accumulated dead records: after bulk
+  deletes, after many re-imports or `modify_store` calls, or on a schedule for a
+  long-lived store. A good rule of thumb is **reclaimable ≳ 20–50 % of
+  `file_bytes`**. It is safe and idempotent; it only ever rewrites live data.
+  Skip it for `":memory:"` (no file) — it is a no-op there.
+
+  ```cpp
+  auto s = client.stats();
+  if (s.file_backed && s.reclaimable_bytes * 2 > s.file_bytes)
+    client.vacuum();                       // >50% of the file is reclaimable
+  ```
+
+- **Back up — `backup(dest)`** *before* anything risky (a large batch import, a
+  schema/embedder change, an upgrade), and on a rotation for durability. The
+  snapshot is already compacted, so a backup doubles as a vacuum you can keep.
+  Restoring is just opening the backup file as a `Client`, or copying it over the
+  live path while no `Client` holds it.
+
+- **Export — `export_jsonl`** to move a store to another machine or another
+  xaiurag version, to archive it in a readable form, or to diff/inspect it. It is
+  text (one JSON object per line), so it survives format-version changes that a
+  raw binary copy would not. It is larger and slower than `backup()` because
+  embeddings are written as numbers — prefer `backup()` for same-version
+  durability, `export_jsonl` for portability.
+
+- **Import — `import_jsonl`** to load an export. It **regenerates all IDs**, so
+  it is always safe to run against a populated store:
+  - *new store* (no `into_store_id`): a clean restore/clone — returns the new id.
+  - *merge* (`into_store_id` given): folds the export's files into an existing
+    store. The embedding `dimension` must match, or it throws.
+
+### A typical maintenance loop
+
+```cpp
+auto s = client.stats();
+std::printf("file=%lld B, live: %d stores / %d files / %lld chunks, reclaimable=%lld B\n",
+            (long long)s.file_bytes, s.store_count, s.file_count,
+            (long long)s.chunk_count, (long long)s.reclaimable_bytes);
+
+client.backup("backups/knowledge-" + today() + ".db");   // restore point first
+if (s.reclaimable_bytes * 2 > s.file_bytes) client.vacuum();   // then reclaim
+```
+
+Everything here is synchronous and uses only the binary store — there is no SQL,
+no `VACUUM` statement, and no external service involved.
+
+### Notes on optimal use
+
+- **Pick the right eraser.** `delete_store(id)` drops one store (appends
+  tombstones — the file *grows* until a `vacuum()`); `vacuum()` reclaims that
+  dead space while keeping all live data; `reset()` discards **everything** and
+  truncates the file. Reach for `reset()` only to start a knowledge file over,
+  not to trim it.
+- **Reclaim in one pass, not continuously.** Every delete/overwrite is an append,
+  so churn inflates the file. Don't `vacuum()` after each delete — batch the
+  deletions, then `vacuum()` once (or on a schedule), guided by
+  `reclaimable_bytes`.
+- **Batch your ingests.** Each `add_file` makes an embedding round-trip. For many
+  documents use `create_file_batch(store_id, files)` (or group inputs) so the
+  embedder sees larger batches and the HTTP cost is amortized across them.
+- **Reuse one `Client`.** A `Client` keeps the per-store vector indexes in memory
+  (built once from the persisted embeddings on first search) and, for a
+  network-backed embedder/reranker/chat, holds a **warm keep-alive HTTP
+  connection** (see [internals](xaiurag-internals.md)). Re-opening a `Client` per
+  operation throws both away — reopening rebuilds the index from disk and
+  re-does the TCP+TLS handshake on the next provider call. Keep one `Client` per
+  store (or per thread) alive for the life of the work.
+- **`:memory:` for throwaway work.** It runs the same machinery with no file;
+  `backup()` / `export_jsonl` still serialize it if you later want to keep it.
+
+The binary-store primitives also ship as a standalone static library
+(`xaiurag_store`, no libcurl) with a CLI, `xaiurag_store_tool`
+(`stats` / `vacuum` / `reset` / `backup` on a `.db` file) — handy for
+maintenance without linking the whole core. See
+[Build & link](#build--link) and the [internals](xaiurag-internals.md).
 
 ---
 

@@ -126,8 +126,34 @@ class BinaryStore {
   // Rewrite the file dropping tombstoned/overwritten records. Optional.
   void compact();
 
+  // Drop ALL records (stores, files, chunks, batches) and reset the chunk-id
+  // sequence. File-backed: the backing file is truncated to just its 16-byte
+  // header and the append stream stays usable. In-memory: clears RAM. This is
+  // irreversible — back up or export first if the data matters.
+  void reset();
+
+  // Write a compacted snapshot (header + only live records) to dest_path, in
+  // the same binary format, without touching this store's own file. Works for
+  // an in-memory store too. Overwrites dest_path.
+  void save_to(const std::string& dest_path) const;
+
+  // Current on-disk size of this store's file (0 when in-memory or absent).
+  int64_t file_bytes() const;
+
+  // Size a freshly compacted file would occupy (header + live records only).
+  // file_bytes() - compacted_bytes() is what compact() would reclaim.
+  int64_t compacted_bytes() const;
+
+  // Live (non-tombstoned) record counts. (all_stores()/chunks_of_store() above
+  // give the records themselves for export.)
+  int store_count() const;
+  int file_count() const;
+  int64_t chunk_count() const;
+  int batch_count() const;
+
   bool file_backed() const;
   std::string format_version() const;
+  const std::string& path() const;  // "" or ":memory:" when not file-backed
 
  private:
   struct Impl;
